@@ -1,17 +1,23 @@
 workflows:
   ios-ipa:
-    name: Ngoc Rong unsigned IPA
+    name: Ngoc Rong v2 - unsigned IPA
     instance_type: mac_mini_m2
     max_build_duration: 30
     environment:
       xcode: latest
     scripts:
+      - name: Test profit, item timers and gold conversion
+        script: |
+          set -eux
+          xcrun swiftc -swift-version 5 -D SELF_TEST -parse-as-library NgocRong.swift -o "$TMPDIR/ngoc-rong-test"
+          "$TMPDIR/ngoc-rong-test"
       - name: Compile and package IPA
         script: |
           set -eux
+          rm -rf Payload NgocRong.ipa
           mkdir -p Payload/NgocRong.app
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-          xcrun --sdk iphoneos swiftc -sdk "$SDK" -target arm64-apple-ios16.0 -parse-as-library -O NgocRong.swift -o Payload/NgocRong.app/NgocRong
+          xcrun --sdk iphoneos swiftc -swift-version 5 -sdk "$SDK" -target arm64-apple-ios16.0 -parse-as-library -Onone NgocRong.swift -o Payload/NgocRong.app/NgocRong
           cat > Payload/NgocRong.app/Info.plist <<'EOF'
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -21,14 +27,44 @@ workflows:
           <key>CFBundleName</key><string>NgocRong</string>
           <key>CFBundleDisplayName</key><string>Ngọc Rồng</string>
           <key>CFBundlePackageType</key><string>APPL</string>
-          <key>CFBundleVersion</key><string>1</string>
-          <key>CFBundleShortVersionString</key><string>1.0</string>
+          <key>CFBundleVersion</key><string>2</string>
+          <key>CFBundleShortVersionString</key><string>2.0</string>
           <key>MinimumOSVersion</key><string>16.0</string>
           <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
           <key>UIDeviceFamily</key><array><integer>1</integer></array>
           <key>UILaunchScreen</key><dict/>
+          <key>CFBundleIcons</key><dict><key>CFBundlePrimaryIcon</key><dict><key>CFBundleIconFiles</key><array><string>AppIcon60x60</string></array><key>UIPrerenderedIcon</key><true/></dict></dict>
+          <key>UISupportedInterfaceOrientations</key><array><string>UIInterfaceOrientationPortrait</string></array>
           </dict></plist>
           EOF
+          python3 - <<'PY'
+          import math, struct, zlib, pathlib
+          base = pathlib.Path("Payload/NgocRong.app")
+          def chunk(tag, data):
+              return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
+          for scale in (2, 3):
+              n = 60 * scale
+              raw = bytearray()
+              for y in range(n):
+                  raw.append(0)
+                  for x in range(n):
+                      u, v = (x+.5)/n, (y+.5)/n
+                      t = (u+v)/2
+                      rgb = [int(42-21*t), int(124-61*t), int(212-91*t)]
+                      d = math.hypot(u-.5, v-.49)
+                      if d < .335:
+                          rgb = [255, 192, 66]
+                          if .25 < d < .285: rgb = [237, 145, 35]
+                          if d < .23: rgb = [255, 211, 109]
+                          if abs(u-.5) < .045 and .34 < v < .65: rgb = [160, 87, 18]
+                          if abs(u-.5) < .135 and (abs(v-.39) < .035 or abs(v-.59) < .035): rgb = [160, 87, 18]
+                      raw.extend(rgb)
+              png = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack(">IIBBBBB", n,n,8,2,0,0,0)) + chunk(b'IDAT', zlib.compress(raw,9)) + chunk(b'IEND', b'')
+              (base / f"AppIcon60x60@{scale}x.png").write_bytes(png)
+          PY
+          plutil -lint Payload/NgocRong.app/Info.plist
+          file Payload/NgocRong.app/NgocRong
           zip -qr NgocRong.ipa Payload
+          unzip -t NgocRong.ipa
     artifacts:
       - NgocRong.ipa
