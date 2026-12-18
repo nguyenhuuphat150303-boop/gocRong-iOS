@@ -682,18 +682,21 @@ struct SettingsScreen: View {
     @State private var gold = ""
     @State private var gems = ""
     @State private var saved = false
+    private enum RateField: Hashable { case gold, gems }
+    @FocusState private var focusedRate: RateField?
     var body: some View {
         NavigationStack {
             Form {
                 Section("Tỷ giá vàng và ngọc") {
                     Text("Giá vàng x").font(.caption).foregroundColor(.secondary)
-                    TextField("16", text: $gold).keyboardType(.decimalPad)
+                    TextField("16", text: $gold).keyboardType(.decimalPad).focused($focusedRate, equals: .gold)
                     Text("Số ngọc / 10.000 VNĐ").font(.caption).foregroundColor(.secondary)
-                    TextField("150", text: $gems).keyboardType(.decimalPad)
+                    TextField("150", text: $gems).keyboardType(.decimalPad).focused($focusedRate, equals: .gems)
                     Metric(label: "1 tỷ vàng", value: money((decimal(gold) ?? 0) > 0 ? 1_000_000 / (decimal(gold) ?? 1) : 0))
                     Button("Lưu tỷ giá") {
                         guard let x = decimal(gold), x >= 0.001, let g = decimal(gems), g >= 1 else { return }
                         store.updateRates(goldX: x, gems: g)
+                        focusedRate = nil
                         saved = true
                     }.disabled((decimal(gold) ?? 0) < 0.001 || (decimal(gems) ?? 0) < 1)
                     if saved { Text("Đã lưu tỷ giá.").foregroundColor(.green) }
@@ -704,6 +707,13 @@ struct SettingsScreen: View {
                     Text("Giá item nhập bằng vàng sẽ đổi sang VNĐ theo tỷ giá. Khi thay đổi tỷ giá, các khoản đã ghi nhận trước đó được giữ nguyên.")
                     Text("Giờ up/ngày chỉ dùng để dự kiến. Bấm Bắt đầu hoặc Tạm dừng để ghi nhận thời gian thực. Các item bật chỉ đếm khi tài khoản đang up, kể cả lúc đóng app. Các bộ đếm là ước tính và không kết nối trực tiếp với game.")
                     Text("Dữ liệu lưu riêng trên iPhone, chưa đồng bộ với Windows.")
+                }
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .toolbar {
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Xong") { focusedRate = nil }
                 }
             }
             .navigationTitle("Cài đặt")
