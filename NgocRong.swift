@@ -698,6 +698,7 @@ struct SettingsScreen: View {
                     }.disabled((decimal(gold) ?? 0) < 0.001 || (decimal(gems) ?? 0) < 1)
                     if saved { Text("Đã lưu tỷ giá.").foregroundColor(.green) }
                 }
+                UpdateSection()
                 Section("Cách tính") {
                     Text("Lãi ròng = tiền vàng − tiền ngọc − chi phí item đã dùng.")
                     Text("Giá item nhập bằng vàng sẽ đổi sang VNĐ theo tỷ giá. Khi thay đổi tỷ giá, các khoản đã ghi nhận trước đó được giữ nguyên.")
@@ -713,6 +714,65 @@ struct SettingsScreen: View {
             .onChange(of: gold) { _ in saved = false }
             .onChange(of: gems) { _ in saved = false }
         }
+    }
+}
+struct UpdateRelease: Decodable {
+    struct Asset: Decodable {
+        let name: String
+        let browser_download_url: URL
+    }
+    let tag_name: String
+    let body: String?
+    let assets: [Asset]
+}
+@MainActor
+final class UpdateChecker: ObservableObject {
+    @Published var release: UpdateRelease?
+    @Published var status = "Chưa kiểm tra"
+    @Published var busy = false
+    var current: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.1" }
+    func check() async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            let url = URL(string: "https://api.github.com/repos/nguyenhuuphat150303-boop/gocRong-iOS/releases/latest")!
+            var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+            request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+            let (data, response) = try await URLSession.shared.data(for: request)
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            if code == 404 { release = nil; status = "Chưa có bản phát hành"; return }
+            guard code == 200 else { throw URLError(.badServerResponse) }
+            let candidate = try JSONDecoder().decode(UpdateRelease.self, from: data)
+            let version = candidate.tag_name.hasPrefix("v") ? String(candidate.tag_name.dropFirst()) : candidate.tag_name
+            if version.compare(current, options: .numeric) == .orderedDescending {
+                release = candidate
+                status = candidate.assets.contains { $0.name.lowercased().hasSuffix(".ipa") } ? "Có bản cập nhật mới" : "Bản mới chưa có IPA"
+            } else { release = nil; status = "Đang dùng phiên bản mới nhất" }
+        } catch { status = "Không kiểm tra được. Hãy thử lại." }
+    }
+}
+struct UpdateSection: View {
+    @StateObject private var checker = UpdateChecker()
+    @EnvironmentObject private var store: FarmStore
+    @Environment(\.openURL) private var openURL
+    var body: some View {
+        Section("Cập nhật ứng dụng") {
+            Metric(label: "Phiên bản hiện tại", value: checker.current)
+            Text(checker.status).font(.subheadline)
+            if let release = checker.release {
+                Metric(label: "Phiên bản mới", value: release.tag_name)
+                if let notes = release.body, !notes.isEmpty { Text(notes).font(.caption) }
+                if let asset = release.assets.first(where: { $0.name.lowercased().hasSuffix(".ipa") }) {
+                    Button("Tải bản cập nhật IPA") {
+                        store.checkpoint()
+                        openURL(asset.browser_download_url)
+                    }
+                }
+            }
+            Button("Kiểm tra cập nhật") { Task { await checker.check() } }.disabled(checker.busy)
+            Text("Tải IPA rồi ký và cài đè bằng ESign. Không xóa app cũ. iOS không cho app tự cài IPA chưa ký.").font(.caption).foregroundColor(.secondary)
+        }.task { await checker.check() }
     }
 }
 #endif
