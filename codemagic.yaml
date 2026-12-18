@@ -1,6 +1,6 @@
 workflows:
   ios-ipa:
-    name: Ngoc Rong v2 - unsigned IPA
+    name: Ngoc Rong v2.1 - unsigned IPA
     instance_type: mac_mini_m2
     max_build_duration: 30
     environment:
@@ -27,8 +27,8 @@ workflows:
           <key>CFBundleName</key><string>NgocRong</string>
           <key>CFBundleDisplayName</key><string>Ngọc Rồng</string>
           <key>CFBundlePackageType</key><string>APPL</string>
-          <key>CFBundleVersion</key><string>2</string>
-          <key>CFBundleShortVersionString</key><string>2.0</string>
+          <key>CFBundleVersion</key><string>3</string>
+          <key>CFBundleShortVersionString</key><string>2.1</string>
           <key>MinimumOSVersion</key><string>16.0</string>
           <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
           <key>UIDeviceFamily</key><array><integer>1</integer></array>
