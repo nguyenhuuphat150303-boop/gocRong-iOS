@@ -47,6 +47,8 @@ struct FarmAccount: Codable, Identifiable {
     var gemCost: Double = 0
     var itemCost: Double = 0
     var items: [FarmItem] = []
+    var armorSeconds: Double? = nil
+    var armorActive: Bool? = nil
     var profit: Double { revenue - gemCost - itemCost }
     var remainingCount: Int { items.reduce(0) { $0 + $1.count } }
     var remainingSeconds: Double { items.reduce(0) { $0 + $1.remaining } }
@@ -65,6 +67,9 @@ struct FarmAccount: Codable, Identifiable {
         let seconds = now.timeIntervalSince(lastUpdated)
         lastUpdated = now
         guard running, seconds > 0 else { return }
+        if armorActive == true, let left = armorSeconds {
+            armorSeconds = max(0, left - seconds)
+        }
         elapsed += seconds
         revenue += rates.goldValue(goldPerHour * seconds / 3600)
         gemCost += rates.gemValue(gemsPer24h * seconds / 86400)
@@ -147,6 +152,23 @@ struct FarmData: Codable {
         new.goldX = 20
         c.settle(start.addingTimeInterval(7200), rates: new)
         near(c.revenue, 112500)
+        var armor = FarmAccount(name: "Armor")
+        armor.lastUpdated = start
+        armor.running = true
+        armor.armorSeconds = 600
+        armor.armorActive = true
+        armor.settle(start.addingTimeInterval(120), rates: r)
+        near(armor.armorSeconds ?? -1, 480)
+        armor.running = false
+        armor.settle(start.addingTimeInterval(240), rates: r)
+        near(armor.armorSeconds ?? -1, 480)
+        armor.running = true
+        armor.armorActive = false
+        armor.settle(start.addingTimeInterval(360), rates: r)
+        near(armor.armorSeconds ?? -1, 480)
+        armor.armorActive = true
+        armor.settle(start.addingTimeInterval(1000), rates: r)
+        near(armor.armorSeconds ?? -1, 0)
         print("PASS: gold, gems, both item currencies, separate accounts, pause, persistence, planned hours and historical costs")
     }
 }
@@ -234,6 +256,19 @@ final class FarmStore: ObservableObject {
         mutate { state in
             guard let index = state.accounts.firstIndex(where: { $0.id == id }) else { return }
             state.accounts[index].running.toggle()
+        }
+    }
+    func setArmor(_ id: UUID, minutes: Double) {
+        mutate { state in
+            guard let index = state.accounts.firstIndex(where: { $0.id == id }) else { return }
+            state.accounts[index].armorSeconds = minutes * 60
+            state.accounts[index].armorActive = minutes > 0
+        }
+    }
+    func toggleArmor(_ id: UUID) {
+        mutate { state in
+            guard let index = state.accounts.firstIndex(where: { $0.id == id }) else { return }
+            state.accounts[index].armorActive = !(state.accounts[index].armorActive ?? false)
         }
     }
     func resetProfit(_ id: UUID) {
@@ -395,6 +430,7 @@ struct AccountCard: View {
             Metric(label: "Vàng / \(hoursText(account.plannedHours))", value: number(account.goldPerHour * account.plannedHours))
             Metric(label: "Item còn lại", value: "\(account.remainingCount)")
             Metric(label: "Giá trị item còn lại", value: money(account.remainingValue(rates)))
+            ArmorPanel(account: account)
             HStack {
                 Button(account.running ? "Tạm dừng" : "Bắt đầu") { store.toggleAccount(account.id) }
                     .buttonStyle(.borderedProminent)
@@ -416,6 +452,45 @@ struct AccountCard: View {
     }
 }
 
+struct ArmorPanel: View {
+    @EnvironmentObject private var store: FarmStore
+    let account: FarmAccount
+    @State private var editing = false
+    @State private var minutes = ""
+    private var left: Double { account.armorSeconds ?? 0 }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Divider()
+            Label("Giáp luyện tập", systemImage: "shield.fill").font(.subheadline.bold()).foregroundColor(navy)
+            HStack {
+                Text(account.armorSeconds == nil ? "Chưa cài" : clock(left))
+                    .font(.system(.title3, design: .monospaced).bold())
+                    .foregroundColor(left <= 0 ? .red : blue)
+                Spacer()
+                Text(left <= 0 ? (account.armorSeconds == nil ? "" : "Đã hết") : (account.running && account.armorActive == true ? "Đang đếm" : "Đã dừng"))
+                    .font(.caption).foregroundColor(.secondary)
+            }
+            HStack {
+                Button("Nhập phút") {
+                    minutes = input(left / 60)
+                    editing = true
+                }.buttonStyle(.bordered)
+                Button(account.armorActive == true ? "Dừng giáp" : "Bật giáp") {
+                    store.toggleArmor(account.id)
+                }.buttonStyle(.bordered).disabled(left <= 0)
+            }
+        }
+        .alert("Thời gian giáp luyện tập", isPresented: $editing) {
+            TextField("Số phút còn lại", text: $minutes).keyboardType(.decimalPad)
+            Button("Lưu") {
+                if let value = decimal(minutes), value <= 1_000_000 {
+                    store.setArmor(account.id, minutes: value)
+                }
+            }.disabled(decimal(minutes) == nil || (decimal(minutes) ?? 0) > 1_000_000)
+            Button("Hủy", role: .cancel) {}
+        } message: { Text("Nhập số phút còn lại. Giáp chỉ đếm khi tài khoản đang up và giáp được bật.") }
+    }
+}
 struct AccountDraft: Identifiable {
     var id = UUID()
     var accountID: UUID?
@@ -499,6 +574,7 @@ struct ItemsScreen: View {
                 if let account = selectedAccount {
                     selector(account: account)
                     itemSummary(account.projected(now, rates: store.data.rates))
+                    Card { ArmorPanel(account: account.projected(now, rates: store.data.rates)) }
                     Button { adding = AccountSelection(id: account.id) } label: {
                         Label("Thêm item", systemImage: "plus.circle.fill")
                             .font(.headline).frame(maxWidth: .infinity).padding(6)
