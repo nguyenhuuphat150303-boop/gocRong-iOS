@@ -174,6 +174,8 @@ struct FarmData: Codable {
 }
 #else
 import SwiftUI
+import CryptoKit
+import Security
 
 // MARK: - Presentation helpers
 private let navy = Color(red: 0.10, green: 0.23, blue: 0.38)
@@ -326,6 +328,8 @@ struct RootView: View {
                 .tabItem { Label("Item còn lại", systemImage: "shippingbox.fill") }
             CompareScreen()
                 .tabItem { Label("So sánh up", systemImage: "chart.bar.xaxis") }
+            DotLiveScreen()
+                .tabItem { Label("VPS", systemImage: "server.rack") }
             SettingsScreen()
                 .tabItem { Label("Cài đặt", systemImage: "gearshape.fill") }
         }
@@ -782,7 +786,7 @@ struct SettingsScreen: View {
                     Text("Lãi ròng = tiền vàng − tiền ngọc − chi phí item đã dùng.")
                     Text("Giá item nhập bằng vàng sẽ đổi sang VNĐ theo tỷ giá. Khi thay đổi tỷ giá, các khoản đã ghi nhận trước đó được giữ nguyên.")
                     Text("Giờ up/ngày chỉ dùng để dự kiến. Bấm Bắt đầu hoặc Tạm dừng để ghi nhận thời gian thực. Các item bật chỉ đếm khi tài khoản đang up, kể cả lúc đóng app. Các bộ đếm là ước tính và không kết nối trực tiếp với game.")
-                    Text("Dữ liệu lưu riêng trên iPhone, chưa đồng bộ với Windows.")
+                    Text("Bộ đếm lãi lưu riêng trên iPhone. Mục VPS hiển thị dữ liệu đọc trực tiếp từ Dot Sync.")
                 }
             }
             .scrollDismissesKeyboard(.interactively)
@@ -861,4 +865,223 @@ struct UpdateSection: View {
         }.task { await checker.check() }
     }
 }
+
+// MARK: - Dot live monitor (read-only)
+struct DotLiveItem: Decodable {
+    let kind: String
+    let quantity: Int64?
+    let activeSeconds: Int64?
+    let minutesPerItem: Int64
+    let readAt: Int64
+    var estimated: Double? {
+        guard let q = quantity, q >= 0, minutesPerItem > 0 else { return nil }
+        return Double(q) * Double(minutesPerItem) * 60 + Double(activeSeconds ?? 0)
+    }
+}
+struct DotLiveAccount: Decodable, Identifiable {
+    let name: String
+    let status: String
+    let goldPerHour: String
+    let updatedAt: Int64
+    let armorSeconds: Int64?
+    let armorReadAt: Int64
+    let items: [DotLiveItem]
+    var id: String { name }
+}
+struct DotLiveSnapshot: Decodable {
+    let schema: Int
+    let running: Bool
+    let generatedAt: Int64
+    let accounts: [DotLiveAccount]
+}
+final class DotPinDelegate: NSObject, URLSessionDelegate, URLSessionTaskDelegate {
+    let pin: String
+    init(pin: String) { self.pin = pin }
+    func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
+                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+              let trust = challenge.protectionSpace.serverTrust,
+              let cert = SecTrustGetCertificateAtIndex(trust, 0) else {
+            completionHandler(.cancelAuthenticationChallenge, nil); return
+        }
+        let digest = SHA256.hash(data: SecCertificateCopyData(cert) as Data)
+        let actual = digest.map { String(format: "%02x", Int($0)) }.joined()
+        guard actual == pin else { completionHandler(.cancelAuthenticationChallenge, nil); return }
+        completionHandler(.useCredential, URLCredential(trust: trust))
+    }
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+enum DotSecrets {
+    static let base: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+        kSecAttrService as String: "com.ngocrong.manager.dot-sync", kSecAttrAccount as String: "pair"]
+    static func read() -> String {
+        var query = base
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var value: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &value) == errSecSuccess,
+              let data = value as? Data else { return "" }
+        return String(data: data, encoding: .utf8) ?? ""
+    }
+    static func save(_ val: String) -> Bool {
+        let data = Data(val.utf8)
+        let result = SecItemUpdate(base as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        if result == errSecSuccess { return true }
+        guard result == errSecItemNotFound else { return false }
+        var item = base
+        item[kSecValueData as String] = data
+        item[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        return SecItemAdd(item as CFDictionary, nil) == errSecSuccess
+    }
+    static func clear() { SecItemDelete(base as CFDictionary) }
+}
+@MainActor final class DotLiveStore: ObservableObject {
+    @Published var snapshot: DotLiveSnapshot?
+    @Published var message = "Chưa kết nối"
+    @Published var busy = false
+    @Published var connected = false
+    private var revision = UUID()
+    private var endpoint: URL?
+    private var pin = ""
+    private var token = ""
+    static func validPair(_ code: String) -> [String]? {
+        let parts = code.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().components(separatedBy: ".")
+        let chars = CharacterSet(charactersIn: "abcdef0123456789")
+        guard parts.count == 2, parts.allSatisfy({ $0.count == 64 && $0.unicodeScalars.allSatisfy { chars.contains($0) } }) else { return nil }
+        return parts
+    }
+    func configure(ip: String, code: String) -> Bool {
+        disconnect()
+        let clean = ip.trimmingCharacters(in: .whitespacesAndNewlines)
+        let octets = clean.components(separatedBy: ".")
+        guard octets.count == 4, octets.allSatisfy({ part in
+            guard let n = Int(part), n >= 0, n <= 255 else { return false }
+            return String(n) == part
+        }), let parts = Self.validPair(code),
+              let url = URL(string: "https://" + clean + ":8443/snapshot") else {
+            message = "IP hoặc mã ghép nối không hợp lệ."; return false
+        }
+        endpoint = url; pin = parts[0]; token = parts[1]; connected = true
+        return true
+    }
+    func disconnect() {
+        revision = UUID(); endpoint = nil; pin = ""; token = ""; snapshot = nil; busy = false; connected = false
+        message = "Đã ngắt kết nối"
+    }
+    func refresh() async {
+        guard !busy, let url = endpoint, connected else { return }
+        let r = revision
+        busy = true
+        defer { if revision == r { busy = false } }
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 8
+        config.timeoutIntervalForResource = 12
+        config.httpCookieStorage = nil
+        let session = URLSession(configuration: config, delegate: DotPinDelegate(pin: pin), delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
+        request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard revision == r else { return }
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            guard status == 200 else {
+                snapshot = nil
+                message = status == 401 ? "Mã ghép nối đã đổi." : status == 503 ? "Dot đang dừng hoặc không có dữ liệu mới." : "Lỗi máy chủ (\(status))."
+                return
+            }
+            guard data.count <= 1_048_576 else { throw URLError(.dataLengthExceedsMaximum) }
+            let next = try JSONDecoder().decode(DotLiveSnapshot.self, from: data)
+            guard next.schema == 1 else { throw URLError(.cannotParseResponse) }
+            snapshot = next
+            message = next.running ? "Đã đồng bộ lúc " + Date().formatted(date: .omitted, time: .shortened) : "Dot đang dừng"
+        } catch {
+            guard revision == r else { return }
+            snapshot = nil; message = "Không kết nối được. Kiểm tra Dot Sync, port 8443 và mã ghép nối."
+        }
+    }
+}
+struct DotLiveAccountCard: View {
+    let account: DotLiveAccount
+    let generatedAt: Int64
+    private func seconds(_ n: Int64?) -> String { guard let n = n, n >= 0 else { return "Chưa đọc được" }; return clock(Double(min(n, 100_000_000))) }
+    private func age(_ stamp: Int64) -> String { guard stamp > 0 else { return "Chưa rõ" }; return "\(max(0, (generatedAt - stamp) / 1000)) giây trước" }
+    var body: some View {
+        Card {
+            HStack {
+                Text(account.name).font(.headline).foregroundColor(navy)
+                Spacer()
+                Text(generatedAt - account.updatedAt > 60_000 ? "Dữ liệu cũ" : "Mới").font(.caption).foregroundColor(generatedAt - account.updatedAt > 60_000 ? .orange : .green)
+            }
+            Metric(label: "Trạng thái", value: account.status)
+            Metric(label: "Vàng/giờ", value: account.goldPerHour)
+            Metric(label: "Giáp luyện tập", value: seconds(account.armorSeconds))
+            Text("Đọc giáp: " + age(account.armorReadAt)).font(.caption).foregroundColor(.secondary)
+            ForEach(account.items, id: \.kind) { item in
+                Divider()
+                Metric(label: item.kind, value: item.quantity.map { String($0) + " item" } ?? "Chưa đọc được")
+                Metric(label: "Hiệu lực", value: seconds(item.activeSeconds))
+                if let total = item.estimated {
+                    Metric(label: item.activeSeconds == nil ? "Tổng kho (chưa gồm hiệu lực)" : "Tổng thời gian ước tính", value: clock(min(total, 100_000_000)))
+                }
+                Text("Đọc item: " + age(item.readAt)).font(.caption).foregroundColor(.secondary)
+            }
+        }
+    }
+}
+struct DotLiveScreen: View {
+    @AppStorage("dot-live-ip-v1") private var ip = ""
+    @State private var code = ""
+    @FocusState private var editing: Bool
+    @StateObject private var live = DotLiveStore()
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 14) {
+                    Card {
+                        Text("Kết nối VPS").font(.headline)
+                        TextField("IP VPS", text: $ip).keyboardType(.numbersAndPunctuation).textInputAutocapitalization(.never).autocorrectionDisabled().focused($editing)
+                        SecureField("Dán mã ghép nối từ Dot Sync", text: $code).textInputAutocapitalization(.never).autocorrectionDisabled().focused($editing)
+                        Button("Kết nối / lưu mã") {
+                            editing = false
+                            if live.configure(ip: ip, code: code) {
+                                if !DotSecrets.save(code) { live.message = "Không lưu được mã vào Keychain." }
+                                Task { await live.refresh() }
+                            }
+                        }.buttonStyle(.borderedProminent)
+                        Button("Ngắt và quên mã") { live.disconnect(); DotSecrets.clear(); code = "" }.buttonStyle(.bordered)
+                        Text(live.message).font(.subheadline)
+                        Text("Tự làm mới mỗi 15 giây khi đang mở mục này. Dữ liệu chỉ đọc, không thay đổi bộ đếm lãi thủ công.").font(.caption).foregroundColor(.secondary)
+                    }
+                    if let snapshot = live.snapshot, snapshot.running {
+                        ForEach(snapshot.accounts) { account in
+                            DotLiveAccountCard(account: account, generatedAt: snapshot.generatedAt)
+                        }
+                        if snapshot.accounts.isEmpty { Text("Chưa có tài khoản trong RuntimeStats.") }
+                    }
+                }.padding(16)
+            }
+            .background(canvas)
+            .navigationTitle("VPS trực tiếp")
+            .scrollDismissesKeyboard(.interactively)
+            .toolbar { ToolbarItem(placement: .navigationBarTrailing) { Button("Làm mới") { Task { await live.refresh() } }.disabled(live.busy || !live.connected) } }
+            .task {
+                if code.isEmpty {
+                    code = DotSecrets.read()
+                    if !code.isEmpty { _ = live.configure(ip: ip, code: code) }
+                }
+                while !Task.isCancelled {
+                    await live.refresh()
+                    do { try await Task.sleep(nanoseconds: 15_000_000_000) } catch { break }
+                }
+            }
+        }
+    }
+}
+
 #endif
+
