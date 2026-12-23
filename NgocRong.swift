@@ -96,6 +96,137 @@ struct FarmData: Codable {
     }
 }
 
+// MARK: - Live data and automatic durations (also covered by CI self-tests)
+enum DotDisplay {
+    static let foodIDs: Set<Int> = [663, 664, 665, 666, 667]
+    static let foodNames: Set<String> = ["banh pudding", "xuc xich", "kem dau", "mi ly", "sushi"]
+    static func normalized(_ name: String) -> String {
+        name.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "vi_VN"))
+            .replacingOccurrences(of: "đ", with: "d")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    static func isFood(_ item: DotLiveItem) -> Bool {
+        if let id = item.id { return foodIDs.contains(id) }
+        return foodNames.contains(normalized(item.kind)) || normalized(item.kind) == "thuc an"
+    }
+    static func preset(_ item: DotLiveItem) -> Double? {
+        if let id = item.id {
+            if foodIDs.contains(id) || id == 381 { return 10 }
+            if id == 764 || id == 1635 { return 30 }
+        }
+        switch normalized(item.kind) {
+        case "cuong no", "ta ac", "thuc an": return 10
+        case "khau trang", "co bon la", "co 4 la": return 30
+        default: return isFood(item) ? 10 : nil
+        }
+    }
+    static func minutes(_ item: DotLiveItem, saved: [String: Double] = [:]) -> Double? {
+        if let value = preset(item) { return value }
+        let value = saved[item.key] ?? Double(item.minutesPerItem)
+        return value.isFinite && value > 0 && value <= 1440 ? value : nil
+    }
+    static func stockSeconds(_ item: DotLiveItem, saved: [String: Double] = [:]) -> Double? {
+        guard let q = item.quantity, q >= 0, let m = minutes(item, saved: saved) else { return nil }
+        return min(Double(q) * m * 60, 100_000_000)
+    }
+    static func duration(_ seconds: Double) -> String {
+        let total = Int(max(0, min(seconds, 100_000_000)) / 60)
+        let days = total / 1440
+        let hours = total / 60 % 24
+        let mins = total % 60
+        if days > 0 { return "\(days)n \(hours)g \(mins)p" }
+        if hours > 0 { return "\(hours)g \(mins)p" }
+        return "\(mins)p"
+    }
+    static func goldValue(_ raw: String) -> Double? {
+        let token = raw.split(separator: "/", maxSplits: 1).first.map(String.init) ?? raw
+        let cleaned = token.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            .replacingOccurrences(of: " ", with: "")
+        guard !cleaned.isEmpty else { return nil }
+        // RuntimeStats uses full grouping (1.672.247.937); also accept 1.1b and 1,1b.
+        if let suffix = cleaned.last, let scale = ["b": 1e9, "m": 1e6, "k": 1e3][String(suffix)] {
+            guard let value = Double(String(cleaned.dropLast()).replacingOccurrences(of: ",", with: ".")), value >= 0, value.isFinite else { return nil }
+            return value * scale
+        }
+        // Accept already compact text such as 1B1.
+        if let marker = cleaned.firstIndex(where: { "bmk".contains($0) }),
+           let scale = ["b": 1e9, "m": 1e6, "k": 1e3][String(cleaned[marker])] {
+            let left = String(cleaned[..<marker])
+            let right = String(cleaned[cleaned.index(after: marker)...])
+            guard !left.isEmpty, !right.isEmpty, left.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  right.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  let value = Double(left + "." + right), value.isFinite else { return nil }
+            return value * scale
+        }
+        let digits = cleaned.replacingOccurrences(of: ".", with: "").replacingOccurrences(of: ",", with: "")
+        guard !digits.isEmpty, digits.allSatisfy({ $0.isASCII && $0.isNumber }), let value = Double(digits), value.isFinite else { return nil }
+        return value
+    }
+    static func goldCompact(_ raw: String) -> String {
+        guard let value = goldValue(raw), value.isFinite, value >= 0, value <= 1e15 else { return "—" }
+        let scale: Double
+        let label: String
+        if value >= 1e9 { scale = 1e9; label = "B" }
+        else if value >= 1e6 { scale = 1e6; label = "M" }
+        else if value >= 1e3 { scale = 1e3; label = "K" }
+        else { return String(Int(value)) }
+        let parts = String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), value / scale).split(separator: ".")
+        let remainder = String(parts.last ?? "").replacingOccurrences(of: "0+$", with: "", options: .regularExpression)
+        return String(parts.first ?? "") + label + remainder
+    }
+    static func foodSummary(_ items: [DotLiveItem], limited: Bool) -> (quantity: Int64?, seconds: Double?, partial: Bool) {
+        let foods = items.filter(isFood)
+        guard !foods.isEmpty else { return (nil, nil, true) }
+        var count: Int64 = 0
+        var known = 0
+        for item in foods {
+            guard let q = item.quantity, q >= 0, q <= 1_000_000_000 else { continue }
+            count += q
+            known += 1
+        }
+        guard known > 0 else { return (nil, nil, true) }
+        return (count, min(Double(count) * 600, 100_000_000), limited || known != foods.count)
+    }
+}
+struct DotLiveItem: Decodable {
+    let id: Int?
+    let kind: String
+    let quantity: Int64?
+    let activeSeconds: Int64?
+    let minutesPerItem: Int64
+    let readAt: Int64
+    var key: String { id.map { String($0) } ?? kind }
+}
+struct DotLiveAccount: Decodable, Identifiable {
+    let name: String
+    let status: String
+    let goldPerHour: String
+    let updatedAt: Int64
+    let gems: String?
+    let pink: String?
+    let goldEarned: String?
+    let gold: String?
+    let train: String?
+    let location: String?
+    let bag: String?
+    let items: [DotLiveItem]
+    let autoItems: [DotLiveItem]?
+    let autoVerified: Bool?
+    let autoLimited: Bool?
+    var id: String { name }
+    var visibleItems: [DotLiveItem] {
+        if autoVerified == true { return autoItems ?? [] }
+        if autoVerified == nil { return items }
+        return []
+    }
+}
+struct DotLiveSnapshot: Decodable {
+    let schema: Int
+    let running: Bool
+    let generatedAt: Int64
+    let accounts: [DotLiveAccount]
+}
+
 #if SELF_TEST
 @main struct FarmSelfTests {
     static func near(_ a: Double, _ b: Double) {
@@ -166,6 +297,27 @@ struct FarmData: Codable {
         armor.armorActive = true
         armor.settle(start.addingTimeInterval(1000), rates: r)
         near(armor.armorSeconds ?? -1, 600)
+        precondition(DotDisplay.goldCompact("1.100.000.000 / giờ") == "1B1")
+        precondition(DotDisplay.goldCompact("1.672.247.937 / giờ") == "1B67")
+        precondition(DotDisplay.goldCompact("1,1b") == "1B1")
+        precondition(DotDisplay.goldCompact("950.000.000 / giờ") == "950M")
+        precondition(DotDisplay.goldCompact("—") == "—")
+        let foods = [62, 99, 0, 99, 99].enumerated().map { index, q in
+            DotLiveItem(id: 663 + index, kind: "Food", quantity: Int64(q), activeSeconds: nil, minutesPerItem: 0, readAt: 1)
+        }
+        let totalFood = DotDisplay.foodSummary(foods, limited: false)
+        precondition(totalFood.quantity == 359 && totalFood.seconds == 215400 && !totalFood.partial)
+        precondition(DotDisplay.duration(totalFood.seconds!) == "2n 11g 50p")
+        let mask = DotLiveItem(id: 764, kind: "Khẩu trang", quantity: 44, activeSeconds: nil, minutesPerItem: 0, readAt: 1)
+        precondition(DotDisplay.stockSeconds(mask, saved: ["764": 1]) == 79200)
+        let leaf = DotLiveItem(id: 1635, kind: "Cỏ bốn lá", quantity: 44, activeSeconds: nil, minutesPerItem: 0, readAt: 1)
+        precondition(DotDisplay.stockSeconds(leaf) == 79200)
+        let unknown = DotLiveItem(id: 663, kind: "Pudding", quantity: nil, activeSeconds: nil, minutesPerItem: 0, readAt: 1)
+        precondition(DotDisplay.stockSeconds(unknown) == nil)
+        precondition(DotDisplay.foodSummary([foods[1], unknown], limited: false).partial)
+        precondition(DotDisplay.foodSummary([unknown], limited: false).quantity == nil)
+        precondition(DotDisplay.stockSeconds(foods[2]) == 0)
+        print("PASS: automatic live item durations, partial food stocks, compact gold")
         print("PASS: gold, gems, both item currencies, separate accounts, pause, persistence, planned hours and historical costs")
     }
 }
@@ -326,7 +478,7 @@ struct RootView: View {
             CompareScreen()
                 .tabItem { Label("So sánh up", systemImage: "chart.bar.xaxis") }
             DotLiveScreen()
-                .tabItem { Label("VPS", systemImage: "server.rack") }
+                .tabItem { Label("Tổng", systemImage: "server.rack") }
             SettingsScreen()
                 .tabItem { Label("Cài đặt", systemImage: "gearshape.fill") }
         }
@@ -823,43 +975,6 @@ struct UpdateSection: View {
 }
 
 // MARK: - Dot live monitor (read-only)
-struct DotLiveItem: Decodable {
-    let id: Int?
-    let kind: String
-    let quantity: Int64?
-    let activeSeconds: Int64?
-    let minutesPerItem: Int64
-    let readAt: Int64
-    var key: String { id.map { String($0) } ?? kind }
-    var estimated: Double? {
-        guard let q = quantity, q >= 0, minutesPerItem > 0 else { return nil }
-        return Double(q) * Double(minutesPerItem) * 60 + Double(activeSeconds ?? 0)
-    }
-}
-struct DotLiveAccount: Decodable, Identifiable {
-    let name: String
-    let status: String
-    let goldPerHour: String
-    let updatedAt: Int64
-    let gems: String?
-    let pink: String?
-    let goldEarned: String?
-    let gold: String?
-    let train: String?
-    let location: String?
-    let bag: String?
-    let items: [DotLiveItem]
-    let autoItems: [DotLiveItem]?
-    let autoVerified: Bool?
-    let autoLimited: Bool?
-    var id: String { name }
-}
-struct DotLiveSnapshot: Decodable {
-    let schema: Int
-    let running: Bool
-    let generatedAt: Int64
-    let accounts: [DotLiveAccount]
-}
 final class DotPinDelegate: NSObject, URLSessionDelegate, URLSessionTaskDelegate {
     let pin: String
     init(pin: String) { self.pin = pin }
@@ -971,132 +1086,334 @@ enum DotSecrets {
         }
     }
 }
+struct DotStockLine: View {
+    let title: String
+    let quantity: Int64?
+    let seconds: Double?
+    var partial = false
+    private var qtyText: String {
+        guard let q = quantity, q >= 0 else { return "—" }
+        return (partial ? "≥" : "") + number(Double(q))
+    }
+    private var timeText: String {
+        guard let seconds = seconds else { return "—" }
+        return (partial ? "≥" : "") + DotDisplay.duration(seconds)
+    }
+    private var quantityColor: Color {
+        guard let q = quantity, q >= 0 else { return .secondary }
+        return q == 0 ? .red : q <= 10 ? .orange : navy
+    }
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(title).font(.subheadline)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(qtyText).font(.subheadline.weight(.semibold)).monospacedDigit()
+                .foregroundColor(quantityColor)
+                .frame(minWidth: 34, alignment: .trailing)
+            Text(timeText).font(.caption.weight(.medium)).monospacedDigit()
+                .foregroundColor(.secondary)
+                .frame(minWidth: 76, alignment: .trailing)
+                .fixedSize(horizontal: true, vertical: false)
+        }
+        .accessibilityElement(children: .combine)
+        .padding(.vertical, 4)
+    }
+}
+
 struct DotLiveItemRow: View {
     let item: DotLiveItem
     let generatedAt: Int64
     @AppStorage("dot-vps-minutes-v1") private var saved = Data()
     @State private var minutesText = ""
     @FocusState private var editing: Bool
-    private var minutes: Double {
-        let values = (try? JSONDecoder().decode([String: Double].self, from: saved)) ?? [:]
-        return values[item.key] ?? Double(item.minutesPerItem)
+    private var values: [String: Double] {
+        (try? JSONDecoder().decode([String: Double].self, from: saved)) ?? [:]
     }
+    private var minutes: Double? { DotDisplay.minutes(item, saved: values) }
     private var age: Int64 { max(0, (generatedAt - item.readAt) / 1000) }
-    private var countText: String { item.quantity.map { String($0) + " item" } ?? "Chưa đọc được" }
-    private var color: Color { guard let count = item.quantity else { return .secondary }; return count == 0 ? .red : count <= 10 ? .orange : .green }
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack {
-                Text(item.id.map { "[\($0)] " + item.kind } ?? item.kind).font(.subheadline.weight(.semibold))
+        VStack(alignment: .leading, spacing: 5) {
+            DotStockLine(title: item.kind, quantity: item.quantity, seconds: DotDisplay.stockSeconds(item, saved: values))
+            HStack(alignment: .firstTextBaseline) {
+                if let minutes = minutes {
+                    Text("\(input(minutes)) phút/item").font(.caption).foregroundColor(.secondary)
+                } else {
+                    Text("Chưa biết phút/item").font(.caption).foregroundColor(.orange)
+                }
                 Spacer()
-                Text(countText).font(.subheadline.weight(.bold)).foregroundColor(color)
+                if let active = item.activeSeconds, active >= 0 {
+                    Text("Hiệu lực lúc đọc: " + clock(Double(min(active, 100_000_000))))
+                        .font(.caption).foregroundColor(.secondary)
+                }
             }
-            if let count = item.quantity, count >= 0, minutes > 0 {
-                Metric(label: "Thời gian kho ước tính", value: clock(min(Double(count)*minutes*60, 100_000_000)))
+            // Preset items never require manual entry, even if an old override exists.
+            if DotDisplay.preset(item) == nil && item.minutesPerItem <= 0 {
+                HStack {
+                    TextField("Phút/item", text: $minutesText).keyboardType(.decimalPad)
+                        .focused($editing).textFieldStyle(.roundedBorder)
+                    Button("Lưu") {
+                        guard let value = decimal(minutesText), value > 0, value <= 1440 else { return }
+                        var next = values
+                        next[item.key] = value
+                        if let data = try? JSONEncoder().encode(next) { saved = data; editing = false }
+                    }.buttonStyle(.bordered).controlSize(.small)
+                }
             }
-            if let active = item.activeSeconds, active >= 0 {
-                Metric(label: "Hiệu lực lúc đọc", value: clock(Double(min(active, 100_000_000))))
+            if age > 180 {
+                Text("Item đọc \(age) giây trước").font(.caption).foregroundColor(.orange)
             }
-            HStack {
-                Text("Phút/item").font(.caption).foregroundColor(.secondary)
-                TextField("Chưa đặt", text: $minutesText).keyboardType(.decimalPad).focused($editing).textFieldStyle(.roundedBorder)
-                Button("Lưu") {
-                    guard let value = decimal(minutesText), value <= 1440 else { return }
-                    var values = (try? JSONDecoder().decode([String: Double].self, from: saved)) ?? [:]
-                    values[item.key] = value
-                    if let data = try? JSONEncoder().encode(values) { saved = data; editing = false }
-                }.buttonStyle(.bordered).controlSize(.small)
-            }
-            Text(age > 180 ? "Dữ liệu cũ • \(age) giây trước" : "Đọc item \(age) giây trước").font(.caption).foregroundColor(age > 180 ? .orange : .secondary)
-        }.onAppear { minutesText = minutes > 0 ? input(minutes) : "" }
+        }
+        .onAppear { minutesText = minutes.map(input) ?? "" }
     }
 }
-struct DotLiveAccountCard: View {
+
+struct DotSummaryCard: View {
     let account: DotLiveAccount
+    let index: Int
     let generatedAt: Int64
-    private func seconds(_ n: Int64?) -> String { guard let n = n, n >= 0 else { return "Chưa đọc được" }; return clock(Double(min(n, 100_000_000))) }
+    let expanded: Bool
+    let toggle: () -> Void
+    @AppStorage("dot-vps-minutes-v1") private var saved = Data()
+    private var storedMinutes: [String: Double] {
+        (try? JSONDecoder().decode([String: Double].self, from: saved)) ?? [:]
+    }
+    private var items: [DotLiveItem] { account.visibleItems }
+    private var foods: [DotLiveItem] { items.filter(DotDisplay.isFood) }
+    private var others: [DotLiveItem] { items.filter { !DotDisplay.isFood($0) } }
+    private var stale: Bool { generatedAt - account.updatedAt > 60_000 }
+    private var itemStale: Bool { items.contains { generatedAt - $0.readAt > 180_000 } }
     var body: some View {
         Card {
-            HStack {
-                Text(account.name).font(.headline).foregroundColor(navy)
-                Spacer()
-                Text(generatedAt - account.updatedAt > 60_000 ? "Dữ liệu cũ" : "Mới").font(.caption).foregroundColor(generatedAt - account.updatedAt > 60_000 ? .orange : .green)
+            Button(action: toggle) { header }
+                .buttonStyle(.plain)
+                .accessibilityLabel(expanded ? "Thu gọn " + account.name : "Mở rộng " + account.name)
+            Divider()
+            if expanded { details }
+            if account.autoVerified == false {
+                Text("Chưa đọc được DS tự động dùng của tài khoản này.").font(.caption).foregroundColor(.orange)
+            } else if items.isEmpty {
+                Text("Chưa nhận được item.").font(.caption).foregroundColor(.secondary)
+            } else {
+                stockHeader
+                if expanded {
+                    expandedStock
+                } else {
+                    compactStock
+                }
             }
-            Metric(label: "Trạng thái", value: account.status)
+            if account.autoLimited == true || itemStale {
+                Text(account.autoLimited == true ? "Danh sách chưa xác nhận đầy đủ." : "Dữ liệu item đã cũ.")
+                    .font(.caption).foregroundColor(.orange)
+            }
+        }
+    }
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(alignment: .top, spacing: 8) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Tài khoản \(index)").font(.caption.weight(.semibold)).foregroundColor(blue)
+                    Text(account.name).font(.headline).foregroundColor(navy)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 8)
+                Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                    .font(.subheadline.weight(.semibold)).foregroundColor(blue).padding(.top, 4)
+            }
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(DotDisplay.goldCompact(account.goldPerHour))
+                    .font(.system(.title2, design: .rounded).weight(.bold)).monospacedDigit()
+                    .foregroundColor(navy)
+                Text("vàng/giờ").font(.caption).foregroundColor(.secondary)
+                Spacer(minLength: 4)
+                Text(stale ? "Dữ liệu cũ" : account.status)
+                    .font(.caption).foregroundColor(stale ? .orange : .secondary)
+                    .multilineTextAlignment(.trailing)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .contentShape(Rectangle())
+    }
+    private var stockHeader: some View {
+        HStack(spacing: 8) {
+            Text("Item").frame(maxWidth: .infinity, alignment: .leading)
+            Text("SL").frame(minWidth: 34, alignment: .trailing)
+            Text("Còn lại").frame(minWidth: 76, alignment: .trailing)
+        }.font(.caption.weight(.semibold)).foregroundColor(.secondary)
+    }
+    private var foodLine: some View {
+        let sum = DotDisplay.foodSummary(foods, limited: account.autoLimited == true)
+        return DotStockLine(title: "Thức ăn", quantity: sum.quantity, seconds: sum.seconds, partial: sum.partial)
+    }
+    private var compactStock: some View {
+        VStack(spacing: 3) {
+            ForEach(others, id: \.key) { item in
+                DotStockLine(title: item.kind, quantity: item.quantity, seconds: DotDisplay.stockSeconds(item, saved: storedMinutes))
+            }
+            if !foods.isEmpty { foodLine }
+        }
+    }
+    private var expandedStock: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            if !foods.isEmpty {
+                foodLine
+                ForEach(foods, id: \.key) { item in
+                    DotLiveItemRow(item: item, generatedAt: generatedAt).padding(.leading, 8)
+                }
+                if !others.isEmpty { Divider() }
+            }
+            ForEach(others, id: \.key) { item in
+                DotLiveItemRow(item: item, generatedAt: generatedAt)
+            }
+        }
+    }
+    private var details: some View {
+        VStack(alignment: .leading, spacing: 7) {
             Metric(label: "Vàng/giờ", value: account.goldPerHour)
             Metric(label: "Ngọc xanh", value: account.gems ?? "—")
             Metric(label: "Ngọc hồng", value: account.pink ?? "—")
             if let earned = account.goldEarned, !earned.isEmpty { Metric(label: "Vàng đã up", value: earned) }
             if let gold = account.gold, !gold.isEmpty { Metric(label: "Vàng hiện có", value: gold) }
             if let train = account.train, !train.isEmpty { Metric(label: "Đã train", value: train) }
-            if let location = account.location, !location.isEmpty { Metric(label: "Địa điểm", value: location) }
-            if let bag = account.bag, !bag.isEmpty { Metric(label: "Hành trang", value: bag) }
-            if account.autoVerified == true {
-                Text("Vật phẩm tự động dùng").font(.subheadline.weight(.semibold)).foregroundColor(navy)
-                if account.autoLimited == true { Text("Chưa xác nhận đã đọc hết danh sách.").font(.caption).foregroundColor(.orange) }
-                ForEach(account.autoItems ?? [], id: \.key) { item in
-                    Divider()
-                    DotLiveItemRow(item: item, generatedAt: generatedAt)
-                }
-                if (account.autoItems ?? []).isEmpty { Text("Chưa nhận được dòng item.").font(.caption).foregroundColor(.secondary) }
-            } else if account.autoVerified == false {
-                Text("Chưa đọc được tab tự động dùng hoặc chưa khớp tài khoản.").font(.caption).foregroundColor(.orange)
-            } else {
-                Text("Dot phiên bản cũ").font(.caption).foregroundColor(.orange)
-                ForEach(account.items, id: \.key) { item in
-                    Divider()
-                    DotLiveItemRow(item: item, generatedAt: generatedAt)
-                }
-            }
+            Divider()
         }
     }
 }
+
+struct DotIndexedAccount: Identifiable {
+    let index: Int
+    let account: DotLiveAccount
+    var id: String { account.id }
+}
+
+enum DotPage: String, CaseIterable, Identifiable {
+    case summary = "Tổng"
+    case detail = "Chi tiết"
+    case connect = "Kết nối"
+    var id: String { rawValue }
+}
+
 struct DotLiveScreen: View {
     @AppStorage("dot-live-ip-v1") private var ip = ""
     @State private var code = ""
     @FocusState private var editing: Bool
     @StateObject private var live = DotLiveStore()
+    @State private var page: DotPage = .summary
+    @State private var expanded: Set<String> = []
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(spacing: 14) {
-                    Card {
-                        Text("Kết nối VPS").font(.headline)
-                        TextField("IP VPS", text: $ip).keyboardType(.numbersAndPunctuation).textInputAutocapitalization(.never).autocorrectionDisabled().focused($editing)
-                        SecureField("Dán mã ghép nối từ Dot Sync", text: $code).textInputAutocapitalization(.never).autocorrectionDisabled().focused($editing)
-                        Button("Kết nối / lưu mã") {
-                            editing = false
-                            if live.configure(ip: ip, code: code) {
-                                if !DotSecrets.save(code) { live.message = "Không lưu được mã vào Keychain." }
-                                Task { await live.refresh() }
+                LazyVStack(spacing: 11) {
+                    Picker("Chế độ xem", selection: $page) {
+                        ForEach(DotPage.allCases) { option in Text(option.rawValue).tag(option) }
+                    }.pickerStyle(.segmented)
+                    if page == .connect {
+                        connection
+                    } else {
+                        status
+                        if let snapshot = live.snapshot, snapshot.running {
+                            if snapshot.accounts.isEmpty {
+                                Text("Chưa có tài khoản trong RuntimeStats.").font(.subheadline).foregroundColor(.secondary)
+                            } else {
+                                if page == .summary { goldTotal(snapshot) }
+                                accounts(snapshot)
                             }
-                        }.buttonStyle(.borderedProminent)
-                        Button("Ngắt và quên mã") { live.disconnect(); DotSecrets.clear(); code = "" }.buttonStyle(.bordered)
-                        Text(live.message).font(.subheadline)
-                        Text("Tự làm mới mỗi 15 giây khi mở mục VPS. Dot quét lần lượt từng tài khoản; số lượng hiển thị theo lần đọc gần nhất. Không thay đổi bộ đếm lãi thủ công.").font(.caption).foregroundColor(.secondary)
-                    }
-                    if let snapshot = live.snapshot, snapshot.running {
-                        ForEach(snapshot.accounts) { account in
-                            DotLiveAccountCard(account: account, generatedAt: snapshot.generatedAt)
+                        } else if !live.connected {
+                            Button("Thiết lập kết nối VPS") { page = .connect }.buttonStyle(.borderedProminent)
                         }
-                        if snapshot.accounts.isEmpty { Text("Chưa có tài khoản trong RuntimeStats.") }
                     }
-                }.padding(16)
+                }.padding(12)
             }
             .background(canvas)
             .navigationTitle("VPS trực tiếp")
+            .navigationBarTitleDisplayMode(.inline)
             .scrollDismissesKeyboard(.interactively)
             .toolbar { ToolbarItem(placement: .navigationBarTrailing) { Button("Làm mới") { Task { await live.refresh() } }.disabled(live.busy || !live.connected) } }
-            .task {
-                if code.isEmpty {
-                    code = DotSecrets.read()
-                    if !code.isEmpty { _ = live.configure(ip: ip, code: code) }
+            .refreshable { await live.refresh() }
+            .task { await startPolling() }
+        }
+    }
+    private var status: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Circle().fill(live.snapshot?.running == true ? Color.green : Color.orange).frame(width: 8, height: 8)
+                Text(live.message).font(.caption)
+                Spacer()
+                if live.busy { ProgressView().controlSize(.small) }
+            }
+            Text("Thời gian kho = số lượng × phút/item • n = ngày, g = giờ, p = phút.")
+                .font(.caption2).foregroundColor(.secondary)
+        }.padding(.horizontal, 3)
+    }
+    private func goldTotal(_ snapshot: DotLiveSnapshot) -> some View {
+        let fresh = snapshot.accounts.filter { snapshot.generatedAt - $0.updatedAt <= 60_000 }
+        let rates = fresh.compactMap { DotDisplay.goldValue($0.goldPerHour) }
+        let total = rates.reduce(0, +)
+        let totalText = rates.isEmpty ? "—" : DotDisplay.goldCompact(String(format: "%.0f", total))
+        return Card {
+            HStack(alignment: .firstTextBaseline) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Tổng vàng/giờ").font(.caption.weight(.semibold)).foregroundColor(.secondary)
+                    Text(totalText).font(.system(.largeTitle, design: .rounded).weight(.bold)).foregroundColor(navy).monospacedDigit()
                 }
-                while !Task.isCancelled {
-                    await live.refresh()
-                    do { try await Task.sleep(nanoseconds: 15_000_000_000) } catch { break }
+                Spacer()
+                Text("\(rates.count)/\(snapshot.accounts.count) acc có số liệu mới")
+                    .font(.caption).foregroundColor(rates.count == snapshot.accounts.count ? .secondary : .orange)
+                    .multilineTextAlignment(.trailing)
+            }
+        }
+    }
+    private func accounts(_ snapshot: DotLiveSnapshot) -> some View {
+        VStack(spacing: 10) {
+            HStack {
+                Text("\(snapshot.accounts.count) tài khoản").font(.subheadline.weight(.semibold)).foregroundColor(navy)
+                Spacer()
+                if page == .summary {
+                    Button("Mở tất cả") { expanded = Set(snapshot.accounts.map(\.id)) }
+                    Button("Thu gọn") { expanded.removeAll() }
+                }
+            }.font(.caption.weight(.semibold)).padding(.horizontal, 3)
+            ForEach(snapshot.accounts.enumerated().map { DotIndexedAccount(index: $0.offset + 1, account: $0.element) }) { row in
+                let account = row.account
+                DotSummaryCard(account: account, index: row.index, generatedAt: snapshot.generatedAt,
+                               expanded: page == .detail || expanded.contains(account.id)) {
+                    if page == .detail { page = .summary; expanded.remove(account.id) }
+                    else if expanded.contains(account.id) { expanded.remove(account.id) }
+                    else { expanded.insert(account.id) }
                 }
             }
+        }
+    }
+    private var connection: some View {
+        Card {
+            Text("Kết nối VPS").font(.headline)
+            TextField("IP VPS", text: $ip).keyboardType(.numbersAndPunctuation)
+                .textInputAutocapitalization(.never).autocorrectionDisabled().focused($editing)
+                .textFieldStyle(.roundedBorder)
+            SecureField("Dán mã ghép nối từ Dot Sync", text: $code)
+                .textInputAutocapitalization(.never).autocorrectionDisabled().focused($editing)
+                .textFieldStyle(.roundedBorder)
+            Button("Kết nối / lưu mã") {
+                editing = false
+                if live.configure(ip: ip, code: code) {
+                    if !DotSecrets.save(code) { live.message = "Không lưu được mã vào Keychain." }
+                    page = .summary
+                    Task { await live.refresh() }
+                }
+            }.buttonStyle(.borderedProminent)
+            Button("Ngắt và quên mã") { live.disconnect(); DotSecrets.clear(); code = "" }.buttonStyle(.bordered)
+            Text(live.message).font(.subheadline)
+            Text("Tự làm mới mỗi 15 giây khi mở mục VPS. Không thay đổi bộ đếm lãi thủ công.").font(.caption).foregroundColor(.secondary)
+        }
+    }
+    private func startPolling() async {
+        if code.isEmpty {
+            code = DotSecrets.read()
+            if !code.isEmpty { _ = live.configure(ip: ip, code: code) }
+        }
+        while !Task.isCancelled {
+            await live.refresh()
+            do { try await Task.sleep(nanoseconds: 15_000_000_000) } catch { break }
         }
     }
 }
