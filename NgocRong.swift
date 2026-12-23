@@ -868,11 +868,13 @@ struct UpdateSection: View {
 
 // MARK: - Dot live monitor (read-only)
 struct DotLiveItem: Decodable {
+    let id: Int?
     let kind: String
     let quantity: Int64?
     let activeSeconds: Int64?
     let minutesPerItem: Int64
     let readAt: Int64
+    var key: String { id.map { String($0) } ?? kind }
     var estimated: Double? {
         guard let q = quantity, q >= 0, minutesPerItem > 0 else { return nil }
         return Double(q) * Double(minutesPerItem) * 60 + Double(activeSeconds ?? 0)
@@ -886,6 +888,9 @@ struct DotLiveAccount: Decodable, Identifiable {
     let armorSeconds: Int64?
     let armorReadAt: Int64
     let items: [DotLiveItem]
+    let autoItems: [DotLiveItem]?
+    let autoVerified: Bool?
+    let autoLimited: Bool?
     var id: String { name }
 }
 struct DotLiveSnapshot: Decodable {
@@ -1005,11 +1010,50 @@ enum DotSecrets {
         }
     }
 }
+struct DotLiveItemRow: View {
+    let item: DotLiveItem
+    let generatedAt: Int64
+    @AppStorage("dot-vps-minutes-v1") private var saved = Data()
+    @State private var minutesText = ""
+    @FocusState private var editing: Bool
+    private var minutes: Double {
+        let values = (try? JSONDecoder().decode([String: Double].self, from: saved)) ?? [:]
+        return values[item.key] ?? Double(item.minutesPerItem)
+    }
+    private var age: Int64 { max(0, (generatedAt - item.readAt) / 1000) }
+    private var countText: String { item.quantity.map { String($0) + " item" } ?? "Chưa đọc được" }
+    private var color: Color { guard let count = item.quantity else { return .secondary }; return count == 0 ? .red : count <= 10 ? .orange : .green }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                Text(item.id.map { "[\($0)] " + item.kind } ?? item.kind).font(.subheadline.weight(.semibold))
+                Spacer()
+                Text(countText).font(.subheadline.weight(.bold)).foregroundColor(color)
+            }
+            if let count = item.quantity, count >= 0, minutes > 0 {
+                Metric(label: "Thời gian kho ước tính", value: clock(min(Double(count)*minutes*60, 100_000_000)))
+            }
+            if let active = item.activeSeconds, active >= 0 {
+                Metric(label: "Hiệu lực lúc đọc", value: clock(Double(min(active, 100_000_000))))
+            }
+            HStack {
+                Text("Phút/item").font(.caption).foregroundColor(.secondary)
+                TextField("Chưa đặt", text: $minutesText).keyboardType(.decimalPad).focused($editing).textFieldStyle(.roundedBorder)
+                Button("Lưu") {
+                    guard let value = decimal(minutesText), value <= 1440 else { return }
+                    var values = (try? JSONDecoder().decode([String: Double].self, from: saved)) ?? [:]
+                    values[item.key] = value
+                    if let data = try? JSONEncoder().encode(values) { saved = data; editing = false }
+                }.buttonStyle(.bordered).controlSize(.small)
+            }
+            Text(age > 180 ? "Dữ liệu cũ • \(age) giây trước" : "Đọc item \(age) giây trước").font(.caption).foregroundColor(age > 180 ? .orange : .secondary)
+        }.onAppear { minutesText = minutes > 0 ? input(minutes) : "" }
+    }
+}
 struct DotLiveAccountCard: View {
     let account: DotLiveAccount
     let generatedAt: Int64
     private func seconds(_ n: Int64?) -> String { guard let n = n, n >= 0 else { return "Chưa đọc được" }; return clock(Double(min(n, 100_000_000))) }
-    private func age(_ stamp: Int64) -> String { guard stamp > 0 else { return "Chưa rõ" }; return "\(max(0, (generatedAt - stamp) / 1000)) giây trước" }
     var body: some View {
         Card {
             HStack {
@@ -1020,15 +1064,22 @@ struct DotLiveAccountCard: View {
             Metric(label: "Trạng thái", value: account.status)
             Metric(label: "Vàng/giờ", value: account.goldPerHour)
             Metric(label: "Giáp luyện tập", value: seconds(account.armorSeconds))
-            Text("Đọc giáp: " + age(account.armorReadAt)).font(.caption).foregroundColor(.secondary)
-            ForEach(account.items, id: \.kind) { item in
-                Divider()
-                Metric(label: item.kind, value: item.quantity.map { String($0) + " item" } ?? "Chưa đọc được")
-                Metric(label: "Hiệu lực", value: seconds(item.activeSeconds))
-                if let total = item.estimated {
-                    Metric(label: item.activeSeconds == nil ? "Tổng kho (chưa gồm hiệu lực)" : "Tổng thời gian ước tính", value: clock(min(total, 100_000_000)))
+            if account.autoVerified == true {
+                Text("Vật phẩm tự động dùng").font(.subheadline.weight(.semibold)).foregroundColor(navy)
+                if account.autoLimited == true { Text("Chưa xác nhận đã đọc hết danh sách.").font(.caption).foregroundColor(.orange) }
+                ForEach(account.autoItems ?? [], id: \.key) { item in
+                    Divider()
+                    DotLiveItemRow(item: item, generatedAt: generatedAt)
                 }
-                Text("Đọc item: " + age(item.readAt)).font(.caption).foregroundColor(.secondary)
+                if (account.autoItems ?? []).isEmpty { Text("Chưa nhận được dòng item.").font(.caption).foregroundColor(.secondary) }
+            } else if account.autoVerified == false {
+                Text("Chưa đọc được tab tự động dùng hoặc chưa khớp tài khoản.").font(.caption).foregroundColor(.orange)
+            } else {
+                Text("Dot phiên bản cũ").font(.caption).foregroundColor(.orange)
+                ForEach(account.items, id: \.key) { item in
+                    Divider()
+                    DotLiveItemRow(item: item, generatedAt: generatedAt)
+                }
             }
         }
     }
@@ -1055,7 +1106,7 @@ struct DotLiveScreen: View {
                         }.buttonStyle(.borderedProminent)
                         Button("Ngắt và quên mã") { live.disconnect(); DotSecrets.clear(); code = "" }.buttonStyle(.bordered)
                         Text(live.message).font(.subheadline)
-                        Text("Tự làm mới mỗi 15 giây khi đang mở mục này. Dữ liệu chỉ đọc, không thay đổi bộ đếm lãi thủ công.").font(.caption).foregroundColor(.secondary)
+                        Text("Tự làm mới mỗi 15 giây khi mở mục VPS. Dot quét lần lượt từng tài khoản; số lượng hiển thị theo lần đọc gần nhất. Không thay đổi bộ đếm lãi thủ công.").font(.caption).foregroundColor(.secondary)
                     }
                     if let snapshot = live.snapshot, snapshot.running {
                         ForEach(snapshot.accounts) { account in
@@ -1084,4 +1135,5 @@ struct DotLiveScreen: View {
 }
 
 #endif
+
 
