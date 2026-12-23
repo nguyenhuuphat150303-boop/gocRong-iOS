@@ -67,9 +67,6 @@ struct FarmAccount: Codable, Identifiable {
         let seconds = now.timeIntervalSince(lastUpdated)
         lastUpdated = now
         guard running, seconds > 0 else { return }
-        if armorActive == true, let left = armorSeconds {
-            armorSeconds = max(0, left - seconds)
-        }
         elapsed += seconds
         revenue += rates.goldValue(goldPerHour * seconds / 3600)
         gemCost += rates.gemValue(gemsPer24h * seconds / 86400)
@@ -158,17 +155,17 @@ struct FarmData: Codable {
         armor.armorSeconds = 600
         armor.armorActive = true
         armor.settle(start.addingTimeInterval(120), rates: r)
-        near(armor.armorSeconds ?? -1, 480)
+        near(armor.armorSeconds ?? -1, 600)
         armor.running = false
         armor.settle(start.addingTimeInterval(240), rates: r)
-        near(armor.armorSeconds ?? -1, 480)
+        near(armor.armorSeconds ?? -1, 600)
         armor.running = true
         armor.armorActive = false
         armor.settle(start.addingTimeInterval(360), rates: r)
-        near(armor.armorSeconds ?? -1, 480)
+        near(armor.armorSeconds ?? -1, 600)
         armor.armorActive = true
         armor.settle(start.addingTimeInterval(1000), rates: r)
-        near(armor.armorSeconds ?? -1, 0)
+        near(armor.armorSeconds ?? -1, 600)
         print("PASS: gold, gems, both item currencies, separate accounts, pause, persistence, planned hours and historical costs")
     }
 }
@@ -434,7 +431,6 @@ struct AccountCard: View {
             Metric(label: "Vàng / \(hoursText(account.plannedHours))", value: number(account.goldPerHour * account.plannedHours))
             Metric(label: "Item còn lại", value: "\(account.remainingCount)")
             Metric(label: "Giá trị item còn lại", value: money(account.remainingValue(rates)))
-            ArmorPanel(account: account)
             HStack {
                 Button(account.running ? "Tạm dừng" : "Bắt đầu") { store.toggleAccount(account.id) }
                     .buttonStyle(.borderedProminent)
@@ -456,45 +452,6 @@ struct AccountCard: View {
     }
 }
 
-struct ArmorPanel: View {
-    @EnvironmentObject private var store: FarmStore
-    let account: FarmAccount
-    @State private var editing = false
-    @State private var minutes = ""
-    private var left: Double { account.armorSeconds ?? 0 }
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Divider()
-            Label("Giáp luyện tập", systemImage: "shield.fill").font(.subheadline.bold()).foregroundColor(navy)
-            HStack {
-                Text(account.armorSeconds == nil ? "Chưa cài" : clock(left))
-                    .font(.system(.title3, design: .monospaced).bold())
-                    .foregroundColor(left <= 0 ? .red : blue)
-                Spacer()
-                Text(left <= 0 ? (account.armorSeconds == nil ? "" : "Đã hết") : (account.running && account.armorActive == true ? "Đang đếm" : "Đã dừng"))
-                    .font(.caption).foregroundColor(.secondary)
-            }
-            HStack {
-                Button("Nhập phút") {
-                    minutes = input(left / 60)
-                    editing = true
-                }.buttonStyle(.bordered)
-                Button(account.armorActive == true ? "Dừng giáp" : "Bật giáp") {
-                    store.toggleArmor(account.id)
-                }.buttonStyle(.bordered).disabled(left <= 0)
-            }
-        }
-        .alert("Thời gian giáp luyện tập", isPresented: $editing) {
-            TextField("Số phút còn lại", text: $minutes).keyboardType(.decimalPad)
-            Button("Lưu") {
-                if let value = decimal(minutes), value <= 1_000_000 {
-                    store.setArmor(account.id, minutes: value)
-                }
-            }.disabled(decimal(minutes) == nil || (decimal(minutes) ?? 0) > 1_000_000)
-            Button("Hủy", role: .cancel) {}
-        } message: { Text("Nhập số phút còn lại. Giáp chỉ đếm khi tài khoản đang up và giáp được bật.") }
-    }
-}
 struct AccountDraft: Identifiable {
     var id = UUID()
     var accountID: UUID?
@@ -578,7 +535,6 @@ struct ItemsScreen: View {
                 if let account = selectedAccount {
                     selector(account: account)
                     itemSummary(account.projected(now, rates: store.data.rates))
-                    Card { ArmorPanel(account: account.projected(now, rates: store.data.rates)) }
                     Button { adding = AccountSelection(id: account.id) } label: {
                         Label("Thêm item", systemImage: "plus.circle.fill")
                             .font(.headline).frame(maxWidth: .infinity).padding(6)
@@ -885,8 +841,13 @@ struct DotLiveAccount: Decodable, Identifiable {
     let status: String
     let goldPerHour: String
     let updatedAt: Int64
-    let armorSeconds: Int64?
-    let armorReadAt: Int64
+    let gems: String?
+    let pink: String?
+    let goldEarned: String?
+    let gold: String?
+    let train: String?
+    let location: String?
+    let bag: String?
     let items: [DotLiveItem]
     let autoItems: [DotLiveItem]?
     let autoVerified: Bool?
@@ -1063,7 +1024,13 @@ struct DotLiveAccountCard: View {
             }
             Metric(label: "Trạng thái", value: account.status)
             Metric(label: "Vàng/giờ", value: account.goldPerHour)
-            Metric(label: "Giáp luyện tập", value: seconds(account.armorSeconds))
+            Metric(label: "Ngọc xanh", value: account.gems ?? "—")
+            Metric(label: "Ngọc hồng", value: account.pink ?? "—")
+            if let earned = account.goldEarned, !earned.isEmpty { Metric(label: "Vàng đã up", value: earned) }
+            if let gold = account.gold, !gold.isEmpty { Metric(label: "Vàng hiện có", value: gold) }
+            if let train = account.train, !train.isEmpty { Metric(label: "Đã train", value: train) }
+            if let location = account.location, !location.isEmpty { Metric(label: "Địa điểm", value: location) }
+            if let bag = account.bag, !bag.isEmpty { Metric(label: "Hành trang", value: bag) }
             if account.autoVerified == true {
                 Text("Vật phẩm tự động dùng").font(.subheadline.weight(.semibold)).foregroundColor(navy)
                 if account.autoLimited == true { Text("Chưa xác nhận đã đọc hết danh sách.").font(.caption).foregroundColor(.orange) }
@@ -1135,5 +1102,6 @@ struct DotLiveScreen: View {
 }
 
 #endif
+
 
 
