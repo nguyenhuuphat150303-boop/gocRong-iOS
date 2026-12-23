@@ -114,8 +114,10 @@ enum DotDisplay {
             if foodIDs.contains(id) || id == 381 { return 10 }
             if id == 764 || id == 1635 { return 30 }
         }
-        switch normalized(item.kind) {
-        case "cuong no", "ta ac", "thuc an": return 10
+        let name = normalized(item.kind)
+        if name.range(of: #"(^|[^a-z0-9])e10([^a-z0-9]|$)"#, options: .regularExpression) != nil { return 10 }
+        switch name {
+        case "cuong no", "ta ac", "thuc an", "e10", "nang luong e10": return 10
         case "khau trang", "co bon la", "co 4 la": return 30
         default: return isFood(item) ? 10 : nil
         }
@@ -161,6 +163,21 @@ enum DotDisplay {
         let digits = cleaned.replacingOccurrences(of: ".", with: "").replacingOccurrences(of: ",", with: "")
         guard !digits.isEmpty, digits.allSatisfy({ $0.isASCII && $0.isNumber }), let value = Double(digits), value.isFinite else { return nil }
         return value
+    }
+    static func fullNumber(_ value: Double) -> String {
+        guard value.isFinite, value >= 0, value <= 1e15 else { return "—" }
+        let digits = String(Int64(value.rounded()))
+        let reversed = Array(digits.reversed())
+        var grouped = ""
+        for (i, ch) in reversed.enumerated() {
+            if i > 0 && i % 3 == 0 { grouped.append(".") }
+            grouped.append(ch)
+        }
+        return String(grouped.reversed())
+    }
+    static func goldFull(_ raw: String) -> String {
+        guard let value = goldValue(raw) else { return "—" }
+        return fullNumber(value)
     }
     static func goldCompact(_ raw: String) -> String {
         guard let value = goldValue(raw), value.isFinite, value >= 0, value <= 1e15 else { return "—" }
@@ -225,6 +242,8 @@ struct DotLiveSnapshot: Decodable {
     let running: Bool
     let generatedAt: Int64
     let accounts: [DotLiveAccount]
+    let statsGold: Int64?
+    let statsReadAt: Int64?
 }
 
 #if SELF_TEST
@@ -317,6 +336,17 @@ struct DotLiveSnapshot: Decodable {
         precondition(DotDisplay.foodSummary([foods[1], unknown], limited: false).partial)
         precondition(DotDisplay.foodSummary([unknown], limited: false).quantity == nil)
         precondition(DotDisplay.stockSeconds(foods[2]) == 0)
+        let e10 = DotLiveItem(id: nil, kind: "Năng lượng E10", quantity: 12, activeSeconds: nil, minutesPerItem: 0, readAt: 1)
+        precondition(DotDisplay.stockSeconds(e10) == 7200)
+        precondition(DotDisplay.goldFull("1.100.000.000 / giờ") == "1.100.000.000")
+        precondition(DotDisplay.goldFull("1,1b") == "1.100.000.000")
+        precondition(DotDisplay.fullNumber(135578531528) == "135.578.531.528")
+        let old = Data(#"{"schema":1,"running":true,"generatedAt":1,"accounts":[]}"#.utf8)
+        let oldSnapshot = try JSONDecoder().decode(DotLiveSnapshot.self, from: old)
+        precondition(oldSnapshot.statsGold == nil)
+        let newer = Data(#"{"schema":1,"running":true,"generatedAt":2,"accounts":[],"statsGold":135578531528,"statsReadAt":1}"#.utf8)
+        let newSnapshot = try JSONDecoder().decode(DotLiveSnapshot.self, from: newer)
+        precondition(newSnapshot.statsGold == 135578531528)
         print("PASS: automatic live item durations, partial food stocks, compact gold")
         print("PASS: gold, gems, both item currencies, separate accounts, pause, persistence, planned hours and historical costs")
     }
@@ -469,20 +499,30 @@ final class FarmStore: ObservableObject {
 }
 
 struct RootView: View {
+    @StateObject private var live = DotLiveStore()
+    @AppStorage("dot-live-ip-v1") private var ip = ""
+    @State private var restored = false
     var body: some View {
         TabView {
-            AccountsScreen()
-                .tabItem { Label("Tài khoản", systemImage: "person.2.fill") }
-            ItemsScreen()
-                .tabItem { Label("Item còn lại", systemImage: "shippingbox.fill") }
-            CompareScreen()
-                .tabItem { Label("So sánh up", systemImage: "chart.bar.xaxis") }
-            DotLiveScreen()
+            DotLiveScreen(live: live)
                 .tabItem { Label("Tổng", systemImage: "server.rack") }
+            LiveCompareScreen(live: live)
+                .tabItem { Label("So sánh up", systemImage: "chart.bar.xaxis") }
             SettingsScreen()
                 .tabItem { Label("Cài đặt", systemImage: "gearshape.fill") }
         }
         .tint(blue)
+        .task {
+            if !restored {
+                restored = true
+                let code = DotSecrets.read()
+                if !code.isEmpty { _ = live.configure(ip: ip, code: code) }
+            }
+            while !Task.isCancelled {
+                await live.refresh()
+                do { try await Task.sleep(nanoseconds: 15_000_000_000) } catch { break }
+            }
+        }
     }
 }
 
@@ -865,6 +905,143 @@ struct CompareScreen: View {
         }.background(canvas)
     }
 }
+struct LiveComparePlan: Codable {
+    var hours: Double = 24
+    var gemsPer24h: Double = 13_000
+    var itemCostPerDay: Double? = nil
+}
+struct LiveCompareScreen: View {
+    @ObservedObject var live: DotLiveStore
+    @EnvironmentObject private var store: FarmStore
+    @AppStorage("dot-live-plans-v1") private var planData = Data()
+    @State private var editingAccount: DotLiveAccount?
+    private var plans: [String: LiveComparePlan] {
+        (try? JSONDecoder().decode([String: LiveComparePlan].self, from: planData)) ?? [:]
+    }
+    private func plan(_ account: DotLiveAccount) -> LiveComparePlan {
+        plans[account.id] ?? LiveComparePlan()
+    }
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                LazyVStack(spacing: 12) {
+                    Text(live.message).font(.caption).foregroundColor(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if let snapshot = live.snapshot, snapshot.running {
+                        if snapshot.accounts.isEmpty {
+                            Text("Chưa có tài khoản trên VPS.").foregroundColor(.secondary)
+                        }
+                        ForEach(snapshot.accounts) { account in
+                            LiveCompareCard(account: account, generatedAt: snapshot.generatedAt,
+                                            plan: plan(account), rates: store.data.rates) {
+                                editingAccount = account
+                            }
+                        }
+                    } else {
+                        Text("Kết nối Dot Sync trong mục Tổng để nhận danh sách tài khoản.").foregroundColor(.secondary)
+                    }
+                }.padding(12)
+            }
+            .background(canvas)
+            .navigationTitle("So sánh up")
+            .navigationBarTitleDisplayMode(.inline)
+            .refreshable { await live.refresh() }
+            .toolbar { ToolbarItem(placement: .navigationBarTrailing) {
+                Button("Làm mới") { Task { await live.refresh() } }.disabled(live.busy || !live.connected)
+            } }
+            .sheet(item: $editingAccount) { account in
+                LiveCompareEditor(name: account.name, initial: plan(account)) { next in
+                    var updated = plans
+                    updated[account.id] = next
+                    if let encoded = try? JSONEncoder().encode(updated) { planData = encoded }
+                }
+            }
+        }
+    }
+}
+struct LiveCompareCard: View {
+    let account: DotLiveAccount
+    let generatedAt: Int64
+    let plan: LiveComparePlan
+    let rates: Rates
+    let edit: () -> Void
+    private var speed: Double? {
+        guard generatedAt - account.updatedAt <= 60_000 else { return nil }
+        return DotDisplay.goldValue(account.goldPerHour)
+    }
+    var body: some View {
+        Card {
+            Text(account.name).font(.headline).foregroundColor(navy)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(account.status).font(.caption).foregroundColor(.secondary)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(DotDisplay.goldFull(account.goldPerHour) + " / 1 giờ")
+                    .font(.title3.weight(.bold)).foregroundColor(navy).monospacedDigit()
+                    .fixedSize(horizontal: false, vertical: true)
+                if speed == nil { Text("Chưa có tốc độ mới; không tính dự kiến.").font(.caption).foregroundColor(.orange) }
+            }
+            Metric(label: "Giờ up/ngày", value: hoursText(plan.hours))
+            if let value = speed {
+                let income = rates.goldValue(value * plan.hours)
+                let gemCost = rates.gemValue(plan.gemsPer24h * plan.hours / 24)
+                Metric(label: "Vàng dự kiến/ngày", value: DotDisplay.fullNumber(value * plan.hours))
+                Metric(label: "Doanh thu", value: money(income))
+                Metric(label: "Chi phí ngọc", value: money(gemCost))
+                if let item = plan.itemCostPerDay {
+                    Metric(label: "Chi phí item/ngày", value: money(item))
+                    Metric(label: "Lãi dự kiến", value: money(income - gemCost - item))
+                } else {
+                    Metric(label: "Lãi trước chi phí item", value: money(income - gemCost))
+                    Text("Chưa nhập chi phí item/ngày.").font(.caption).foregroundColor(.orange)
+                }
+            }
+            Button("Chỉnh giờ up và chi phí") { edit() }.buttonStyle(.bordered).controlSize(.small)
+        }
+    }
+}
+struct LiveCompareEditor: View {
+    let name: String
+    let save: (LiveComparePlan) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var hours: String
+    @State private var gems: String
+    @State private var item: String
+    init(name: String, initial: LiveComparePlan, save: @escaping (LiveComparePlan) -> Void) {
+        self.name = name
+        self.save = save
+        _hours = State(initialValue: input(initial.hours))
+        _gems = State(initialValue: input(initial.gemsPer24h))
+        _item = State(initialValue: initial.itemCostPerDay.map(input) ?? "")
+    }
+    private var result: LiveComparePlan? {
+        guard let h = decimal(hours), h <= 24, let g = decimal(gems), g <= 1e9 else { return nil }
+        let expense = item.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : decimal(item)
+        if !item.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && expense == nil { return nil }
+        return LiveComparePlan(hours: h, gemsPer24h: g, itemCostPerDay: expense)
+    }
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section(name) {
+                    Text("Giờ up/ngày (0–24)").font(.caption)
+                    TextField("24", text: $hours).keyboardType(.decimalPad)
+                    Text("Ngọc / 24 giờ").font(.caption)
+                    TextField("13000", text: $gems).keyboardType(.numberPad)
+                    Text("Chi phí item/ngày (VNĐ, theo số giờ trên)").font(.caption)
+                    TextField("Chưa nhập", text: $item).keyboardType(.numberPad)
+                    Text("Để trống nếu chưa biết; nhập 0 nếu không mất chi phí item.").font(.caption).foregroundColor(.secondary)
+                }
+            }.navigationTitle("Thiết lập dự kiến")
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) { Button("Hủy") { dismiss() } }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Lưu") { if let p = result { save(p); dismiss() } }.disabled(result == nil)
+                    }
+                }
+        }
+    }
+}
+
 struct SettingsScreen: View {
     @EnvironmentObject private var store: FarmStore
     @State private var gold = ""
@@ -891,10 +1068,9 @@ struct SettingsScreen: View {
                 }
                 UpdateSection()
                 Section("Cách tính") {
-                    Text("Lãi ròng = tiền vàng − tiền ngọc − chi phí item đã dùng.")
-                    Text("Giá item nhập bằng vàng sẽ đổi sang VNĐ theo tỷ giá. Khi thay đổi tỷ giá, các khoản đã ghi nhận trước đó được giữ nguyên.")
-                    Text("Giờ up/ngày chỉ dùng để dự kiến. Bấm Bắt đầu hoặc Tạm dừng để ghi nhận thời gian thực. Các item bật chỉ đếm khi tài khoản đang up, kể cả lúc đóng app. Các bộ đếm là ước tính và không kết nối trực tiếp với game.")
-                    Text("Bộ đếm lãi lưu riêng trên iPhone. Mục VPS hiển thị dữ liệu đọc trực tiếp từ Dot Sync.")
+                    Text("So sánh up lấy tốc độ vàng và tên tài khoản trực tiếp từ VPS. Giờ up, ngọc và chi phí item/ngày là dữ liệu dự kiến bạn chỉnh riêng cho mỗi tài khoản.")
+                    Text("Lãi dự kiến = tiền vàng − tiền ngọc − chi phí item. Nếu chưa nhập chi phí item, chỉ hiển thị lãi trước khoản này.")
+                    Text("Dữ liệu thủ công ở các bản cũ được giữ nguyên, nhưng không xuất hiện ở menu mới.")
                 }
             }
             .scrollDismissesKeyboard(.interactively)
@@ -1220,16 +1396,12 @@ struct DotSummaryCard: View {
                 Image(systemName: expanded ? "chevron.up" : "chevron.down")
                     .font(.subheadline.weight(.semibold)).foregroundColor(blue).padding(.top, 4)
             }
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(DotDisplay.goldCompact(account.goldPerHour))
-                    .font(.system(.title2, design: .rounded).weight(.bold)).monospacedDigit()
-                    .foregroundColor(navy)
-                Text("vàng/giờ").font(.caption).foregroundColor(.secondary)
-                Spacer(minLength: 4)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(DotDisplay.goldFull(account.goldPerHour) + " / 1 giờ")
+                    .font(.title3.weight(.bold)).monospacedDigit().foregroundColor(navy)
+                    .fixedSize(horizontal: false, vertical: true)
                 Text(stale ? "Dữ liệu cũ" : account.status)
                     .font(.caption).foregroundColor(stale ? .orange : .secondary)
-                    .multilineTextAlignment(.trailing)
-                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .contentShape(Rectangle())
@@ -1269,11 +1441,11 @@ struct DotSummaryCard: View {
     }
     private var details: some View {
         VStack(alignment: .leading, spacing: 7) {
-            Metric(label: "Vàng/giờ", value: account.goldPerHour)
+            Metric(label: "Vàng/giờ", value: DotDisplay.goldFull(account.goldPerHour))
             Metric(label: "Ngọc xanh", value: account.gems ?? "—")
             Metric(label: "Ngọc hồng", value: account.pink ?? "—")
-            if let earned = account.goldEarned, !earned.isEmpty { Metric(label: "Vàng đã up", value: earned) }
-            if let gold = account.gold, !gold.isEmpty { Metric(label: "Vàng hiện có", value: gold) }
+            if let earned = account.goldEarned, !earned.isEmpty { Metric(label: "Vàng đã up", value: DotDisplay.goldFull(earned)) }
+            if let gold = account.gold, !gold.isEmpty { Metric(label: "Vàng hiện có", value: DotDisplay.goldFull(gold)) }
             if let train = account.train, !train.isEmpty { Metric(label: "Đã train", value: train) }
             Divider()
         }
@@ -1297,7 +1469,7 @@ struct DotLiveScreen: View {
     @AppStorage("dot-live-ip-v1") private var ip = ""
     @State private var code = ""
     @FocusState private var editing: Bool
-    @StateObject private var live = DotLiveStore()
+    @ObservedObject var live: DotLiveStore
     @State private var page: DotPage = .summary
     @State private var expanded: Set<String> = []
     var body: some View {
@@ -1312,10 +1484,10 @@ struct DotLiveScreen: View {
                     } else {
                         status
                         if let snapshot = live.snapshot, snapshot.running {
+                            if page == .summary { goldTotal(snapshot) }
                             if snapshot.accounts.isEmpty {
                                 Text("Chưa có tài khoản trong RuntimeStats.").font(.subheadline).foregroundColor(.secondary)
                             } else {
-                                if page == .summary { goldTotal(snapshot) }
                                 accounts(snapshot)
                             }
                         } else if !live.connected {
@@ -1330,7 +1502,7 @@ struct DotLiveScreen: View {
             .scrollDismissesKeyboard(.interactively)
             .toolbar { ToolbarItem(placement: .navigationBarTrailing) { Button("Làm mới") { Task { await live.refresh() } }.disabled(live.busy || !live.connected) } }
             .refreshable { await live.refresh() }
-            .task { await startPolling() }
+            .task { if code.isEmpty { code = DotSecrets.read() } }
         }
     }
     private var status: some View {
@@ -1348,18 +1520,25 @@ struct DotLiveScreen: View {
     private func goldTotal(_ snapshot: DotLiveSnapshot) -> some View {
         let fresh = snapshot.accounts.filter { snapshot.generatedAt - $0.updatedAt <= 60_000 }
         let rates = fresh.compactMap { DotDisplay.goldValue($0.goldPerHour) }
-        let total = rates.reduce(0, +)
-        let totalText = rates.isEmpty ? "—" : DotDisplay.goldCompact(String(format: "%.0f", total))
+        let totalText = rates.isEmpty ? "—" : DotDisplay.fullNumber(rates.reduce(0, +))
         return Card {
-            HStack(alignment: .firstTextBaseline) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Tổng vàng/giờ").font(.caption.weight(.semibold)).foregroundColor(.secondary)
-                    Text(totalText).font(.system(.largeTitle, design: .rounded).weight(.bold)).foregroundColor(navy).monospacedDigit()
-                }
-                Spacer()
-                Text("\(rates.count)/\(snapshot.accounts.count) acc có số liệu mới")
-                    .font(.caption).foregroundColor(rates.count == snapshot.accounts.count ? .secondary : .orange)
-                    .multilineTextAlignment(.trailing)
+            Text("Tổng vàng / 1 giờ").font(.caption.weight(.semibold)).foregroundColor(.secondary)
+            Text(totalText).font(.title2.weight(.bold)).foregroundColor(navy).monospacedDigit()
+                .fixedSize(horizontal: false, vertical: true)
+            Text("\(rates.count)/\(snapshot.accounts.count) acc có số liệu mới")
+                .font(.caption).foregroundColor(rates.count == snapshot.accounts.count ? .secondary : .orange)
+            Divider()
+            Text("Tổng vàng — Thống kê THANHLC").font(.caption.weight(.semibold)).foregroundColor(.secondary)
+            if let gold = snapshot.statsGold, gold >= 0, let readAt = snapshot.statsReadAt, readAt > 0 {
+                Text(DotDisplay.fullNumber(Double(gold))).font(.title2.weight(.bold)).foregroundColor(navy).monospacedDigit()
+                    .fixedSize(horizontal: false, vertical: true)
+                let age = max(0, (snapshot.generatedAt - readAt) / 1000)
+                Text(age > 180 ? "Dữ liệu cũ: đọc \(age)s trước" : "Đọc \(age)s trước")
+                    .font(.caption).foregroundColor(age > 180 ? .orange : .secondary)
+            } else {
+                Text("—").font(.title2.weight(.bold)).foregroundColor(.secondary)
+                Text("Chưa đọc được Thống kê. Dùng Dot Agent v1.7 hoặc mở Thống kê trên VPS.")
+                    .font(.caption).foregroundColor(.orange)
             }
         }
     }
@@ -1403,22 +1582,9 @@ struct DotLiveScreen: View {
             }.buttonStyle(.borderedProminent)
             Button("Ngắt và quên mã") { live.disconnect(); DotSecrets.clear(); code = "" }.buttonStyle(.bordered)
             Text(live.message).font(.subheadline)
-            Text("Tự làm mới mỗi 15 giây khi mở mục VPS. Không thay đổi bộ đếm lãi thủ công.").font(.caption).foregroundColor(.secondary)
-        }
-    }
-    private func startPolling() async {
-        if code.isEmpty {
-            code = DotSecrets.read()
-            if !code.isEmpty { _ = live.configure(ip: ip, code: code) }
-        }
-        while !Task.isCancelled {
-            await live.refresh()
-            do { try await Task.sleep(nanoseconds: 15_000_000_000) } catch { break }
+            Text("Tự làm mới mỗi 15 giây khi mở app. Dữ liệu dùng chung giữa Tổng và So sánh up.").font(.caption).foregroundColor(.secondary)
         }
     }
 }
 
 #endif
-
-
-
