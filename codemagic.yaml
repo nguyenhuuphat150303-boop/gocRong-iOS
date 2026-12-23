@@ -1,6 +1,6 @@
 workflows:
   ios-ipa:
-    name: Ngoc Rong v2.7 Tổng VPS - unsigned IPA
+    name: Ngoc Rong v2.8 Tổng vàng và so sánh VPS - unsigned IPA
     instance_type: mac_mini_m2
     max_build_duration: 30
     environment:
@@ -27,8 +27,8 @@ workflows:
           <key>CFBundleName</key><string>NgocRong</string>
           <key>CFBundleDisplayName</key><string>Ngọc Rồng</string>
           <key>CFBundlePackageType</key><string>APPL</string>
-          <key>CFBundleVersion</key><string>9</string>
-          <key>CFBundleShortVersionString</key><string>2.7</string>
+          <key>CFBundleVersion</key><string>10</string>
+          <key>CFBundleShortVersionString</key><string>2.8</string>
           <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/><key>NSExceptionDomains</key><dict><key>0.0.0.0/0</key><dict><key>NSExceptionAllowsInsecureHTTPLoads</key><true/></dict></dict></dict>
           <key>NSLocalNetworkUsageDescription</key><string>Kết nối Dot Sync trên VPS qua HTTPS và mã ghép nối.</string>
           <key>MinimumOSVersion</key><string>16.0</string>
