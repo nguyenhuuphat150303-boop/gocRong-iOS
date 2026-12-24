@@ -205,7 +205,7 @@ enum DotDisplay {
         return (count, min(Double(count) * 600, 100_000_000), limited || known != foods.count)
     }
 }
-struct DotLiveItem: Decodable {
+struct DotLiveItem: Codable, Equatable {
     let id: Int?
     let kind: String
     let quantity: Int64?
@@ -244,6 +244,121 @@ struct DotLiveSnapshot: Decodable {
     let accounts: [DotLiveAccount]
     let statsGold: Int64?
     let statsReadAt: Int64?
+    let dailyGold: Int64?
+    let dailyActiveSeconds: Int64?
+    let dailyStartAt: Int64?
+    let dailyObservedAt: Int64?
+    let dailyPartial: Bool?
+}
+
+// MARK: - Daily projection and last confirmed warehouse inventory
+struct DailyForecast {
+    let gold: Double
+    let actualGold: Double
+    let accountHours: Double
+    let remainingHours: Double
+    let currentRate: Double
+    let grossVND: Double
+    let partial: Bool
+    static func make(_ snapshot: DotLiveSnapshot, rates: Rates) -> DailyForecast? {
+        guard let earned = snapshot.dailyGold, earned >= 0,
+              let start = snapshot.dailyStartAt, start > 0,
+              let seconds = snapshot.dailyActiveSeconds, seconds >= 0,
+              snapshot.generatedAt >= start, snapshot.generatedAt - start < 86_400_000 else { return nil }
+        var rate: Double = 0
+        var partial = snapshot.dailyPartial ?? true
+        for acc in snapshot.accounts {
+            let status = DotDisplay.normalized(acc.status)
+            let isActive = status.contains("dang danh quai") || status.contains("dang up") || status.contains("dang train")
+            guard isActive else { continue }
+            let age = snapshot.generatedAt - acc.updatedAt
+            guard age >= -5_000, age <= 60_000,
+                  let value = DotDisplay.goldValue(acc.goldPerHour), value.isFinite, value >= 0, value <= 1e15 else {
+                partial = true
+                continue
+            }
+            rate += value
+        }
+        let hours = Double(86_400_000 - (snapshot.generatedAt - start)) / 3_600_000
+        let gold = Double(earned) + rate * hours
+        guard gold.isFinite, gold <= 1e15 else { return nil }
+        return DailyForecast(gold: gold, actualGold: Double(earned), accountHours: Double(seconds) / 3600,
+                             remainingHours: hours, currentRate: rate, grossVND: rates.goldValue(gold), partial: partial)
+    }
+}
+
+struct WarehouseAccount: Codable, Equatable, Identifiable {
+    let name: String
+    var items: [DotLiveItem]
+    var readAt: Int64
+    var partial: Bool
+    var id: String { name }
+}
+struct WarehouseTotal: Identifiable {
+    let id: String
+    let kind: String
+    var quantity: Int64
+}
+enum WarehouseCache {
+    static func merge(_ cached: [WarehouseAccount], _ snapshot: DotLiveSnapshot) -> [WarehouseAccount] {
+        var result = cached
+        for acc in snapshot.accounts {
+            guard acc.autoVerified == true, let incoming = acc.autoItems, !incoming.isEmpty else { continue }
+            let stamp = incoming.map(\.readAt).max() ?? 0
+            guard stamp > 0 else { continue }
+            let at = result.firstIndex { $0.name == acc.name }
+            let old = at.map { result[$0] }
+            guard stamp >= (old?.readAt ?? 0) else { continue }
+            var items = acc.autoLimited == true ? (old?.items ?? []) : []
+            var partial = acc.autoLimited == true
+            for item in incoming {
+                let previous = old?.items.first { $0.key == item.key }
+                let valid = item.quantity.map { $0 >= 0 && $0 <= 1_000_000_000 } ?? false
+                let resolved: DotLiveItem?
+                if !valid {
+                    partial = true
+                    resolved = previous
+                } else if let previous = previous, previous.readAt > item.readAt {
+                    resolved = previous
+                } else {
+                    resolved = item
+                }
+                guard let resolved = resolved else { continue }
+                if let index = items.firstIndex(where: { $0.key == resolved.key }) {
+                    items[index] = resolved
+                } else {
+                    items.append(resolved)
+                }
+            }
+            guard !items.isEmpty else { continue }
+            items.sort { $0.key.localizedStandardCompare($1.key) == .orderedAscending }
+            let next = WarehouseAccount(name: acc.name, items: items, readAt: stamp, partial: partial)
+            if let at = at { result[at] = next } else { result.append(next) }
+        }
+        return result.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+    static func totals(_ accounts: [WarehouseAccount]) -> [WarehouseTotal] {
+        var grouped: [String: WarehouseTotal] = [:]
+        for acc in accounts {
+            for item in acc.items {
+                guard let q = item.quantity, q >= 0, q <= 1_000_000_000 else { continue }
+                var sum = grouped[item.key] ?? WarehouseTotal(id: item.key, kind: item.kind, quantity: 0)
+                sum.quantity += q
+                grouped[item.key] = sum
+            }
+        }
+        return grouped.values.sorted { $0.id.localizedStandardCompare($1.id) == .orderedAscending }
+    }
+    static func icon(_ id: String, _ name: String) -> String {
+        let n = DotDisplay.normalized(name)
+        if id == "381" || n.contains("cuong no") { return "flame.fill" }
+        if let i = Int(id), DotDisplay.foodIDs.contains(i) { return "fork.knife" }
+        if id == "764" || n.contains("khau trang") { return "facemask.fill" }
+        if id == "1635" || n.contains("co bon la") || n.contains("co 4 la") { return "leaf.fill" }
+        if n.contains("e10") { return "bolt.fill" }
+        if id == "2098" || n.contains("ta ac") { return "flame.circle.fill" }
+        return "shippingbox.fill"
+    }
 }
 
 #if SELF_TEST
@@ -347,6 +462,36 @@ struct DotLiveSnapshot: Decodable {
         let newer = Data(#"{"schema":1,"running":true,"generatedAt":2,"accounts":[],"statsGold":135578531528,"statsReadAt":1}"#.utf8)
         let newSnapshot = try JSONDecoder().decode(DotLiveSnapshot.self, from: newer)
         precondition(newSnapshot.statsGold == 135578531528)
+        let day: Int64 = 1_800_000_000_000
+        let now = day + 43_200_000
+        let sample = """
+        {"schema":1,"running":true,"generatedAt":\(now),"dailyGold":1000000000,"dailyStartAt":\(day),"dailyActiveSeconds":7200,"dailyPartial":false,"accounts":[
+        {"name":"A","status":"Đang đánh quái","goldPerHour":"1.000.000.000 / giờ","updatedAt":\(now),"items":[],"autoVerified":true,"autoLimited":false,"autoItems":[{"id":381,"kind":"Cuồng nộ","quantity":10,"minutesPerItem":10,"readAt":\(now)}]},
+        {"name":"B","status":"Đang đánh quái","goldPerHour":"1.000.000.000 / giờ","updatedAt":\(now),"items":[],"autoVerified":true,"autoLimited":false,"autoItems":[{"id":381,"kind":"Cuồng nộ","quantity":20,"minutesPerItem":10,"readAt":\(now)}]},
+        {"name":"C","status":"Đã đóng","goldPerHour":"3.000.000.000 / giờ","updatedAt":\(now),"items":[]}
+        ]}
+        """
+        let observed = try JSONDecoder().decode(DotLiveSnapshot.self, from: Data(sample.utf8))
+        let forecast = DailyForecast.make(observed, rates: r)!
+        near(forecast.gold, 25_000_000_000)
+        near(forecast.grossVND, 1_562_500)
+        near(forecast.accountHours, 2)
+        let firstWarehouse = WarehouseCache.merge([], observed)
+        precondition(firstWarehouse.count == 2 && WarehouseCache.totals(firstWarehouse).first?.quantity == 30)
+        let roundTrip = try JSONDecoder().decode([WarehouseAccount].self, from: JSONEncoder().encode(firstWarehouse))
+        precondition(roundTrip == firstWarehouse)
+        let limited = """
+        {"schema":1,"running":true,"generatedAt":\(now + 1000),"accounts":[
+        {"name":"A","status":"Đang đánh quái","goldPerHour":"1b","updatedAt":\(now + 1000),"items":[],"autoVerified":true,"autoLimited":true,"autoItems":[{"id":381,"kind":"Cuồng nộ","quantity":0,"minutesPerItem":10,"readAt":\(now + 1000)},{"id":764,"kind":"Khẩu trang","quantity":null,"minutesPerItem":30,"readAt":\(now + 1000)}]}
+        ]}
+        """
+        let second = try JSONDecoder().decode(DotLiveSnapshot.self, from: Data(limited.utf8))
+        let merged = WarehouseCache.merge(firstWarehouse, second)
+        precondition(merged.count == 2 && merged[0].partial)
+        precondition(WarehouseCache.totals(merged).first?.quantity == 20)
+        precondition(WarehouseCache.merge(merged, observed) == merged)
+        precondition(DailyForecast.make(oldSnapshot, rates: r) == nil)
+        print("PASS: daily forecast and persistent warehouse, verified quantities, zero and partial reads")
         print("PASS: automatic live item durations, partial food stocks, compact gold")
         print("PASS: gold, gems, both item currencies, separate accounts, pause, persistence, planned hours and historical costs")
     }
@@ -508,6 +653,8 @@ struct RootView: View {
                 .tabItem { Label("Tổng", systemImage: "server.rack") }
             LiveCompareScreen(live: live)
                 .tabItem { Label("So sánh up", systemImage: "chart.bar.xaxis") }
+            WarehouseScreen(live: live)
+                .tabItem { Label("KHO", systemImage: "shippingbox.fill") }
             SettingsScreen()
                 .tabItem { Label("Cài đặt", systemImage: "gearshape.fill") }
         }
@@ -1201,6 +1348,29 @@ enum DotSecrets {
     @Published var message = "Chưa kết nối"
     @Published var busy = false
     @Published var connected = false
+    @Published private(set) var warehouse: [WarehouseAccount] = []
+    private var warehouseKey = ""
+    private static let lastWarehouseKey = "dot-warehouse-scope-v1"
+    init() {
+        if let key = UserDefaults.standard.string(forKey: Self.lastWarehouseKey) {
+            loadWarehouse(key)
+        }
+    }
+    private func loadWarehouse(_ key: String) {
+        warehouseKey = key
+        warehouse = UserDefaults.standard.data(forKey: key)
+            .flatMap { try? JSONDecoder().decode([WarehouseAccount].self, from: $0) } ?? []
+        UserDefaults.standard.set(key, forKey: Self.lastWarehouseKey)
+    }
+    private func storeWarehouse(_ next: DotLiveSnapshot) {
+        guard !warehouseKey.isEmpty else { return }
+        let merged = WarehouseCache.merge(warehouse, next)
+        guard merged != warehouse else { return }
+        warehouse = merged
+        if let data = try? JSONEncoder().encode(merged) {
+            UserDefaults.standard.set(data, forKey: warehouseKey)
+        }
+    }
     private var revision = UUID()
     private var endpoint: URL?
     private var pin = ""
@@ -1222,6 +1392,10 @@ enum DotSecrets {
               let url = URL(string: "https://" + clean + ":8443/snapshot") else {
             message = "IP hoặc mã ghép nối không hợp lệ."; return false
         }
+        let scope = SHA256.hash(data: Data((clean + ":" + parts[0]).utf8))
+            .map { String(format: "%02x", Int($0)) }.joined()
+        let key = "dot-warehouse-v1-" + scope
+        if key != warehouseKey { loadWarehouse(key) }
         endpoint = url; pin = parts[0]; token = parts[1]; connected = true
         return true
     }
@@ -1255,6 +1429,7 @@ enum DotSecrets {
             let next = try JSONDecoder().decode(DotLiveSnapshot.self, from: data)
             guard next.schema == 1 else { throw URLError(.cannotParseResponse) }
             snapshot = next
+            storeWarehouse(next)
             message = next.running ? "Đã đồng bộ lúc " + Date().formatted(date: .omitted, time: .shortened) : "Dot đang dừng"
         } catch {
             guard revision == r else { return }
@@ -1465,7 +1640,131 @@ enum DotPage: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+struct WarehouseScreen: View {
+    @ObservedObject var live: DotLiveStore
+    @State private var expanded: Set<String> = []
+    private var totalRows: [WarehouseTotal] { WarehouseCache.totals(live.warehouse) }
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                LazyVStack(spacing: 12) {
+                    if live.warehouse.isEmpty {
+                        Card {
+                            Text("Kho chưa có dữ liệu").font(.headline).foregroundColor(navy)
+                            Text("Dot sẽ tự lưu số lượng khi đọc thành công D/s vật phẩm tự động dùng trên VPS.")
+                                .font(.subheadline).foregroundColor(.secondary)
+                        }
+                    } else {
+                        totalsCard
+                        accountHeader
+                        ForEach(live.warehouse) { acc in
+                            accountCard(acc)
+                        }
+                    }
+                }.padding(12)
+            }
+            .background(canvas)
+            .navigationTitle("KHO")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("Làm mới") { Task { await live.refresh() } }
+                        .disabled(live.busy || !live.connected)
+                }
+            }
+            .refreshable { await live.refresh() }
+        }
+    }
+    private var totalsCard: some View {
+        Card {
+            HStack {
+                Label("Tổng vật phẩm", systemImage: "shippingbox.fill")
+                    .font(.headline).foregroundColor(navy)
+                Spacer()
+                Text("\(live.warehouse.count) acc").font(.caption.weight(.medium)).foregroundColor(.secondary)
+            }
+            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 7) {
+                ForEach(totalRows) { row in
+                    WarehouseCell(key: row.id, name: row.kind, count: row.quantity)
+                }
+            }
+            Text(live.snapshot?.running == true ? "Số lượng đã đọc gần nhất, không phải thời gian thực từng giây." : "Ngoại tuyến · đang xem số lượng đã lưu.")
+                .font(.caption).foregroundColor(.secondary)
+            if live.warehouse.contains(where: { $0.partial }) {
+                Text("Một số acc đọc chưa đầy đủ; kho giữ số lượng đã biết.")
+                    .font(.caption).foregroundColor(.orange)
+            }
+        }
+    }
+    private var accountHeader: some View {
+        HStack {
+            Text("Theo tài khoản").font(.headline).foregroundColor(navy)
+            Spacer()
+            Button("Mở tất cả") { expanded = Set(live.warehouse.map(\.id)) }
+            Button("Thu gọn") { expanded.removeAll() }
+        }.font(.caption.weight(.semibold)).padding(.horizontal, 3)
+    }
+    private func accountCard(_ acc: WarehouseAccount) -> some View {
+        Card {
+            Button {
+                if expanded.contains(acc.id) { expanded.remove(acc.id) }
+                else { expanded.insert(acc.id) }
+            } label: {
+                HStack {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(acc.name).font(.subheadline.weight(.semibold))
+                            .foregroundColor(navy).fixedSize(horizontal: false, vertical: true)
+                        Text("Đọc " + Date(timeIntervalSince1970: Double(acc.readAt) / 1000)
+                            .formatted(date: .abbreviated, time: .shortened))
+                            .font(.caption2).foregroundColor(.secondary)
+                        if acc.partial {
+                            Text("Chưa đọc đủ").font(.caption2).foregroundColor(.orange)
+                        }
+                    }
+                    Spacer(minLength: 4)
+                    Text("\(acc.items.count) loại").font(.caption).foregroundColor(.secondary)
+                    Image(systemName: expanded.contains(acc.id) ? "chevron.up" : "chevron.down")
+                        .font(.caption.weight(.semibold)).foregroundColor(blue)
+                }.contentShape(Rectangle())
+            }.buttonStyle(.plain)
+            if expanded.contains(acc.id) {
+                Divider()
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 7) {
+                    ForEach(acc.items, id: \.key) { item in
+                        WarehouseCell(key: item.key, name: item.kind, count: item.quantity ?? 0)
+                    }
+                }
+            }
+        }
+    }
+}
+struct WarehouseCell: View {
+    let key: String
+    let name: String
+    let count: Int64
+    var body: some View {
+        HStack(alignment: .center, spacing: 7) {
+            Image(systemName: WarehouseCache.icon(key, name))
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundColor(blue).frame(width: 25)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(name).font(.caption).foregroundColor(navy)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(DotDisplay.fullNumber(Double(count)))
+                    .font(.subheadline.weight(.bold)).monospacedDigit()
+                    .foregroundColor(count == 0 ? .red : count <= 10 ? .orange : navy)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(9).frame(maxWidth: .infinity, alignment: .leading)
+        .background(paleBlue, in: RoundedRectangle(cornerRadius: 11))
+        .accessibilityElement(children: .combine)
+    }
+}
+
 struct DotLiveScreen: View {
+    @EnvironmentObject private var store: FarmStore
     @AppStorage("dot-live-ip-v1") private var ip = ""
     @State private var code = ""
     @FocusState private var editing: Bool
@@ -1484,7 +1783,7 @@ struct DotLiveScreen: View {
                     } else {
                         status
                         if let snapshot = live.snapshot, snapshot.running {
-                            if page == .summary { goldTotal(snapshot) }
+                            if page == .summary { goldTotal(snapshot); dailyCard(snapshot) }
                             if snapshot.accounts.isEmpty {
                                 Text("Chưa có tài khoản trong RuntimeStats.").font(.subheadline).foregroundColor(.secondary)
                             } else {
@@ -1542,6 +1841,38 @@ struct DotLiveScreen: View {
             }
         }
     }
+    private func dailyCard(_ snapshot: DotLiveSnapshot) -> some View {
+        Card {
+            Text("Dự kiến bán vàng hết ngày").font(.headline).foregroundColor(navy)
+            if let forecast = DailyForecast.make(snapshot, rates: store.data.rates) {
+                Text(money(forecast.grossVND)).font(.title2.weight(.bold))
+                    .monospacedDigit().foregroundColor(.green)
+                Text("Tổng thu dự kiến • x" + number(store.data.rates.goldX, decimals: 2))
+                    .font(.caption).foregroundColor(.secondary)
+                Divider()
+                dailyLine("Vàng dự kiến", DotDisplay.fullNumber(forecast.gold))
+                dailyLine("Đã up hôm nay", DotDisplay.fullNumber(forecast.actualGold))
+                dailyLine("Tổng giờ up các acc", number(forecast.accountHours, decimals: 1) + " giờ")
+                dailyLine("Còn đến 00:00 (VN)", number(forecast.remainingHours, decimals: 1) + " giờ")
+                dailyLine("Tốc độ hiện tại", DotDisplay.fullNumber(forecast.currentRate) + "/giờ")
+                if forecast.partial {
+                    Text("Dữ liệu hôm nay chưa đầy đủ. Dự báo chỉ dựa trên phần đã ghi nhận.")
+                        .font(.caption).foregroundColor(.orange)
+                }
+                Text("Giả sử các acc đang up giữ nguyên tốc độ đến hết ngày. Chưa trừ chi phí.")
+                    .font(.caption).foregroundColor(.secondary)
+            } else {
+                Text("Chưa có dữ liệu hôm nay. Cập nhật Dot Agent v1.7.5 trên VPS.")
+                    .font(.caption).foregroundColor(.orange)
+            }
+        }
+    }
+    private func dailyLine(_ label: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label).font(.caption).foregroundColor(.secondary)
+            Text(value).font(.subheadline.weight(.semibold)).monospacedDigit()
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
     private func accounts(_ snapshot: DotLiveSnapshot) -> some View {
         VStack(spacing: 10) {
             HStack {
@@ -1588,3 +1919,4 @@ struct DotLiveScreen: View {
 }
 
 #endif
+
