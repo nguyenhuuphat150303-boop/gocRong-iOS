@@ -239,10 +239,12 @@ struct DotLiveAccount: Decodable, Identifiable {
 }
 struct DotLiveSnapshot: Decodable {
     let schema: Int
+    let source: String?
     let running: Bool
     let generatedAt: Int64
     let accounts: [DotLiveAccount]
     let statsGold: Int64?
+    let statsGoldPerHour: Int64?
     let statsReadAt: Int64?
     let dailyGold: Int64?
     let dailyActiveSeconds: Int64?
@@ -272,7 +274,7 @@ struct DailyForecast {
             let isActive = status.contains("dang danh quai") || status.contains("dang up") || status.contains("dang train")
             guard isActive else { continue }
             let age = snapshot.generatedAt - acc.updatedAt
-            guard age >= -5_000, age <= 60_000,
+            guard age >= -5_000, age <= 360_000,
                   let value = DotDisplay.goldValue(acc.goldPerHour), value.isFinite, value >= 0, value <= 1e15 else {
                 partial = true
                 continue
@@ -705,7 +707,7 @@ struct AccountsScreen: View {
             TimelineView(.periodic(from: Date(), by: 1)) { context in
                 accountsList(now: context.date)
             }
-            .navigationTitle("Ngọc Rồng")
+            .navigationTitle("Hữu Phát")
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button { editor = AccountDraft(name: "Acc \(store.data.accounts.count + 1)") } label: {
@@ -1085,7 +1087,7 @@ struct LiveCompareScreen: View {
                             }
                         }
                     } else {
-                        Text("Kết nối Dot Sync trong mục Tổng để nhận danh sách tài khoản.").foregroundColor(.secondary)
+                        Text("Kết nối Hữu Phát trên VPS trong mục Tổng để nhận danh sách tài khoản.").foregroundColor(.secondary)
                     }
                 }.padding(12)
             }
@@ -1113,7 +1115,7 @@ struct LiveCompareCard: View {
     let rates: Rates
     let edit: () -> Void
     private var speed: Double? {
-        guard generatedAt - account.updatedAt <= 60_000 else { return nil }
+        guard generatedAt - account.updatedAt <= 360_000 else { return nil }
         return DotDisplay.goldValue(account.goldPerHour)
     }
     var body: some View {
@@ -1433,7 +1435,7 @@ enum DotSecrets {
             message = next.running ? "Đã đồng bộ lúc " + Date().formatted(date: .omitted, time: .shortened) : "Dot đang dừng"
         } catch {
             guard revision == r else { return }
-            snapshot = nil; message = "Không kết nối được. Kiểm tra Dot Sync, port 8443 và mã ghép nối."
+            snapshot = nil; message = "Không kết nối được. Kiểm tra Hữu Phát trên VPS, port 8443 và mã ghép nối."
         }
     }
 }
@@ -1532,7 +1534,7 @@ struct DotSummaryCard: View {
     private var items: [DotLiveItem] { account.visibleItems }
     private var foods: [DotLiveItem] { items.filter(DotDisplay.isFood) }
     private var others: [DotLiveItem] { items.filter { !DotDisplay.isFood($0) } }
-    private var stale: Bool { generatedAt - account.updatedAt > 60_000 }
+    private var stale: Bool { generatedAt - account.updatedAt > 360_000 }
     private var itemStale: Bool { items.contains { generatedAt - $0.readAt > 180_000 } }
     var body: some View {
         Card {
@@ -1817,17 +1819,30 @@ struct DotLiveScreen: View {
         }.padding(.horizontal, 3)
     }
     private func goldTotal(_ snapshot: DotLiveSnapshot) -> some View {
-        let fresh = snapshot.accounts.filter { snapshot.generatedAt - $0.updatedAt <= 60_000 }
+        let fresh = snapshot.accounts.filter { snapshot.generatedAt - $0.updatedAt <= 360_000 }
         let rates = fresh.compactMap { DotDisplay.goldValue($0.goldPerHour) }
-        let totalText = rates.isEmpty ? "—" : DotDisplay.fullNumber(rates.reduce(0, +))
+        let liveStatsRate: Int64? = {
+            guard snapshot.source == "huu-phat", let v = snapshot.statsGoldPerHour, v >= 0,
+                  let time = snapshot.statsReadAt, time > 0,
+                  max(0, snapshot.generatedAt - time) <= 360_000 else { return nil }
+            return v
+        }()
+        let totalText = liveStatsRate.map { DotDisplay.fullNumber(Double($0)) } ?? (rates.isEmpty ? "—" : DotDisplay.fullNumber(rates.reduce(0, +)))
         return Card {
             Text("Tổng vàng / 1 giờ").font(.caption.weight(.semibold)).foregroundColor(.secondary)
             Text(totalText).font(.title2.weight(.bold)).foregroundColor(navy).monospacedDigit()
                 .fixedSize(horizontal: false, vertical: true)
-            Text("\(rates.count)/\(snapshot.accounts.count) acc có số liệu mới")
-                .font(.caption).foregroundColor(rates.count == snapshot.accounts.count ? .secondary : .orange)
+            if liveStatsRate != nil {
+                Text("Nguồn: Tổng Vàng 1h • frmVang").font(.caption).foregroundColor(.secondary)
+            } else {
+                Text("\(rates.count)/\(snapshot.accounts.count) acc có số liệu trong vòng 6 phút")
+                    .font(.caption).foregroundColor(rates.count == snapshot.accounts.count ? .secondary : .orange)
+            }
+            if snapshot.source != "huu-phat" {
+                Text("Chưa nhận được nguồn Hữu Phát. Hãy tắt Dot cũ và chạy Hữu Phát trên VPS.").font(.caption).foregroundColor(.orange)
+            }
             Divider()
-            Text("Tổng vàng — Thống kê THANHLC").font(.caption.weight(.semibold)).foregroundColor(.secondary)
+            Text(snapshot.source == "huu-phat" ? "Tổng vàng — Hữu Phát" : "Tổng vàng — nguồn cũ/chưa xác nhận").font(.caption.weight(.semibold)).foregroundColor(.secondary)
             if let gold = snapshot.statsGold, gold >= 0, let readAt = snapshot.statsReadAt, readAt > 0 {
                 Text(DotDisplay.fullNumber(Double(gold))).font(.title2.weight(.bold)).foregroundColor(navy).monospacedDigit()
                     .fixedSize(horizontal: false, vertical: true)
@@ -1836,7 +1851,7 @@ struct DotLiveScreen: View {
                     .font(.caption).foregroundColor(age > 180 ? .orange : .secondary)
             } else {
                 Text("—").font(.title2.weight(.bold)).foregroundColor(.secondary)
-                Text("Chưa đọc được Thống kê. Dùng Dot Agent v1.7 hoặc mở Thống kê trên VPS.")
+                Text("Chưa đọc được Tổng Vàng. Kiểm tra Hữu Phát trên VPS đã quét tới frmVang chưa.")
                     .font(.caption).foregroundColor(.orange)
             }
         }
@@ -1862,7 +1877,7 @@ struct DotLiveScreen: View {
                 Text("Giả sử các acc đang up giữ nguyên tốc độ đến hết ngày. Chưa trừ chi phí.")
                     .font(.caption).foregroundColor(.secondary)
             } else {
-                Text("Chưa có dữ liệu hôm nay. Cập nhật Dot Agent v1.7.5 trên VPS.")
+                Text("Chưa có dữ liệu hôm nay. Bấm Bắt đầu trong Hữu Phát trên VPS.")
                     .font(.caption).foregroundColor(.orange)
             }
         }
@@ -1900,7 +1915,7 @@ struct DotLiveScreen: View {
             TextField("IP VPS", text: $ip).keyboardType(.numbersAndPunctuation)
                 .textInputAutocapitalization(.never).autocorrectionDisabled().focused($editing)
                 .textFieldStyle(.roundedBorder)
-            SecureField("Dán mã ghép nối từ Dot Sync", text: $code)
+            SecureField("Dán mã ghép nối từ Hữu Phát", text: $code)
                 .textInputAutocapitalization(.never).autocorrectionDisabled().focused($editing)
                 .textFieldStyle(.roundedBorder)
             Button("Kết nối / lưu mã") {
