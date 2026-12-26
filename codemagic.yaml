@@ -1,6 +1,6 @@
 workflows:
   ios-ipa:
-    name: Ngoc Rong v2.9 KHO và dự báo - unsigned IPA
+    name: Huu Phat v3.0 - unsigned IPA
     instance_type: mac_mini_m2
     max_build_duration: 30
     environment:
@@ -14,7 +14,7 @@ workflows:
       - name: Compile and package IPA
         script: |
           set -eux
-          rm -rf Payload NgocRong.ipa
+          rm -rf Payload HuuPhat.ipa
           mkdir -p Payload/NgocRong.app
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
           xcrun --sdk iphoneos swiftc -swift-version 5 -sdk "$SDK" -target arm64-apple-ios16.0 -parse-as-library -Onone NgocRong.swift -o Payload/NgocRong.app/NgocRong
@@ -25,12 +25,12 @@ workflows:
           <key>CFBundleExecutable</key><string>NgocRong</string>
           <key>CFBundleIdentifier</key><string>com.ngocrong.manager</string>
           <key>CFBundleName</key><string>NgocRong</string>
-          <key>CFBundleDisplayName</key><string>Ngọc Rồng</string>
+          <key>CFBundleDisplayName</key><string>Hữu Phát</string>
           <key>CFBundlePackageType</key><string>APPL</string>
-          <key>CFBundleVersion</key><string>11</string>
-          <key>CFBundleShortVersionString</key><string>2.9</string>
+          <key>CFBundleVersion</key><string>12</string>
+          <key>CFBundleShortVersionString</key><string>3.0</string>
           <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/><key>NSExceptionDomains</key><dict><key>0.0.0.0/0</key><dict><key>NSExceptionAllowsInsecureHTTPLoads</key><true/></dict></dict></dict>
-          <key>NSLocalNetworkUsageDescription</key><string>Kết nối Dot Sync trên VPS qua HTTPS và mã ghép nối.</string>
+          <key>NSLocalNetworkUsageDescription</key><string>Kết nối Hữu Phát trên VPS qua HTTPS và mã ghép nối.</string>
           <key>MinimumOSVersion</key><string>16.0</string>
           <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
           <key>UIDeviceFamily</key><array><integer>1</integer></array>
@@ -66,10 +66,10 @@ workflows:
           PY
           plutil -lint Payload/NgocRong.app/Info.plist
           file Payload/NgocRong.app/NgocRong
-          zip -qr NgocRong.ipa Payload
-          unzip -t NgocRong.ipa
+          zip -qr HuuPhat.ipa Payload
+          unzip -t HuuPhat.ipa
     artifacts:
-      - NgocRong.ipa
+      - HuuPhat.ipa
 
 
 
