@@ -264,6 +264,100 @@ struct DotLiveSnapshot: Decodable {
     let dailyPartial: Bool?
 }
 
+
+// MARK: - Gold sale calculator and local sale notes
+enum SaleGoldUnit: String, Codable, CaseIterable, Identifiable {
+    case billion = "Tỷ", million = "Triệu", exact = "Vàng"
+    var id: String { rawValue }
+    var multiplier: Int64 {
+        switch self { case .billion: return 1_000_000_000; case .million: return 1_000_000; case .exact: return 1 }
+    }
+}
+
+struct GoldSaleCalculation: Codable, Equatable {
+    static let barGold: Int64 = 36_900_000
+    static let nrjGold: Int64 = 195_000_000
+    static let limit: Int64 = 1_000_000_000_000_000
+    let cash: Int64
+    let bars: Int64
+    let nrj: Int64
+    let totalGold: Int64
+
+    private static func digits(_ text: String) -> Bool {
+        !text.isEmpty && text.utf8.allSatisfy { $0 >= 48 && $0 <= 57 }
+    }
+    static func count(_ raw: String) -> Int64? {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.isEmpty { return 0 }
+        if digits(text) { return Int64(text) }
+        // A pasted full integer may use Vietnamese grouping, not a fractional bar.
+        let separator: Character = text.contains(".") ? "." : ","
+        let parts = text.split(separator: separator, omittingEmptySubsequences: false)
+        guard parts.count > 1, (1...3).contains(parts[0].count),
+              parts.allSatisfy({ digits(String($0)) }),
+              parts.dropFirst().allSatisfy({ $0.count == 3 }) else { return nil }
+        return Int64(parts.joined())
+    }
+    static func gold(_ raw: String, unit: SaleGoldUnit) -> Int64? {
+        if unit == .exact { return count(raw) }
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.isEmpty { return 0 }
+        let normalized = text.replacingOccurrences(of: ",", with: ".")
+        let parts = normalized.split(separator: ".", omittingEmptySubsequences: false)
+        guard (1...2).contains(parts.count), parts.allSatisfy({ digits(String($0)) }),
+              let amount = Decimal(string: normalized, locale: Locale(identifier: "en_US_POSIX")) else { return nil }
+        let converted = amount * Decimal(unit.multiplier)
+        guard converted >= 0, converted <= Decimal(limit) else { return nil }
+        let integer = NSDecimalNumber(decimal: converted).int64Value
+        guard Decimal(integer) == converted else { return nil }
+        return integer
+    }
+    static func make(cash: String, unit: SaleGoldUnit, bars: String, nrj: String) -> GoldSaleCalculation? {
+        guard let cashGold = gold(cash, unit: unit), let tv = count(bars), let n = count(nrj),
+              cashGold >= 0, cashGold <= limit, tv >= 0, n >= 0,
+              tv <= limit / barGold, n <= limit / nrjGold else { return nil }
+        let total = cashGold + tv * barGold + n * nrjGold
+        guard total <= limit else { return nil }
+        return GoldSaleCalculation(cash: cashGold, bars: tv, nrj: n, totalGold: total)
+    }
+    func vnd(rate: Rates) -> Double { rate.goldValue(Double(totalGold)) }
+}
+
+struct GoldSaleNote: Codable, Identifiable {
+    let id: UUID
+    let createdAt: Date
+    let sale: GoldSaleCalculation
+    let rateX: Double
+    let amountVND: Double
+    let note: String
+    init(sale: GoldSaleCalculation, rate: Rates, note: String) {
+        self.id = UUID()
+        self.createdAt = Date()
+        self.sale = sale
+        self.rateX = rate.goldX
+        self.amountVND = sale.vnd(rate: rate)
+        self.note = note
+    }
+}
+
+struct CurrentGoldHolding {
+    let amount: Int64
+    let estimate: Bool
+    let readAt: Int64?
+}
+extension DotLiveSnapshot {
+    var currentGoldHolding: CurrentGoldHolding? {
+        // statsGold is already the converted total: never add the bars a second time.
+        if let gold = statsGold, gold >= 0 {
+            return CurrentGoldHolding(amount: gold, estimate: false, readAt: statsReadAt)
+        }
+        if let estimate = estimatedStatsGold, estimate >= 0 {
+            return CurrentGoldHolding(amount: estimate, estimate: true, readAt: nil)
+        }
+        return nil
+    }
+}
+
 // MARK: - Daily projection and last confirmed warehouse inventory
 struct DailyForecast {
     let gold: Double
@@ -475,6 +569,20 @@ enum ItemAlertPlanner {
     static func main() throws {
         let r = Rates()
         near(r.goldValue(1_000_000_000), 62_500)
+        let sale = GoldSaleCalculation.make(cash: "1,5", unit: .billion, bars: "2", nrj: "3")!
+        precondition(sale.totalGold == 2_158_800_000)
+        near(sale.vnd(rate: r), 134_925)
+        precondition(GoldSaleCalculation.make(cash: "1.000.000.000", unit: .exact, bars: "", nrj: "")?.totalGold == 1_000_000_000)
+        precondition(GoldSaleCalculation.make(cash: "", unit: .billion, bars: "", nrj: "10")?.totalGold == 1_950_000_000)
+        precondition(GoldSaleCalculation.make(cash: "500", unit: .million, bars: "0", nrj: "0")?.totalGold == 500_000_000)
+        precondition(GoldSaleCalculation.make(cash: "1", unit: .billion, bars: "1,5", nrj: "") == nil)
+        precondition(GoldSaleCalculation.make(cash: "-1", unit: .exact, bars: "", nrj: "") == nil)
+        precondition(GoldSaleCalculation.make(cash: "1.2.3", unit: .billion, bars: "", nrj: "") == nil)
+        let saleNote = GoldSaleNote(sale: sale, rate: r, note: "Khách A")
+        let savedSale = try JSONEncoder().encode([saleNote])
+        let decodedSales = try JSONDecoder().decode([GoldSaleNote].self, from: savedSale)
+        precondition(decodedSales.first?.sale == sale && decodedSales.first?.note == "Khách A")
+        near(decodedSales.first!.amountVND, 134_925)
         near(r.gemValue(13_000), 866_666.6666666666)
         var a = FarmAccount(name: "A", goldPerHour: 1_500_000_000, plannedHours: 22)
         let start = Date(timeIntervalSince1970: 100000)
@@ -595,6 +703,8 @@ enum ItemAlertPlanner {
         let iconStats = Data(#"{"schema":1,"running":true,"generatedAt":1000000,"statsGold":305626790403,"statsReadAt":1000000,"statsCashGold":14942267706,"statsGoldBars":400,"statsNrjBars":1415,"statsRowsGold":305627267706,"statsRowsRead":5,"statsRowsComplete":true,"statsRowsReadAt":1000000,"accounts":[{"name":"A","status":"Đang up vàng","goldPerHour":"1100000000","updatedAt":1000000,"goldCash":2314554685,"goldBars":200,"nrjBars":240,"totalGold":56494554685,"goldReadAt":1000000,"items":[]}]}"#.utf8)
         let iconSnapshot = try! JSONDecoder().decode(DotLiveSnapshot.self, from: iconStats)
         precondition(iconSnapshot.statsGold == 305626790403 && iconSnapshot.statsGoldBars == 400 && iconSnapshot.statsNrjBars == 1415)
+        precondition(iconSnapshot.currentGoldHolding?.amount == 305626790403 && iconSnapshot.currentGoldHolding?.estimate == false)
+        near(r.goldValue(Double(iconSnapshot.currentGoldHolding!.amount)), 19_101_674.4001875)
         precondition(iconSnapshot.accounts[0].goldCash == 2314554685 && iconSnapshot.accounts[0].goldBars == 200 && iconSnapshot.accounts[0].nrjBars == 240)
         precondition(oldSnapshot.statsGoldBars == nil)
         let day: Int64 = 1_800_000_000_000
@@ -1116,6 +1226,8 @@ struct RootView: View {
                 .tabItem { Label("So sánh up", systemImage: "chart.bar.xaxis") }
             WarehouseScreen(live: live)
                 .tabItem { Label("KHO", systemImage: "shippingbox.fill") }
+            GoldSaleScreen()
+                .tabItem { Label("Bán vàng", systemImage: "dollarsign.circle") }
             SettingsScreen()
                 .tabItem { Label("Cài đặt", systemImage: "gearshape.fill") }
         }
@@ -1648,6 +1760,183 @@ struct LiveCompareEditor: View {
                     }
                 }
         }
+    }
+}
+
+
+struct GoldSaleScreen: View {
+    @EnvironmentObject private var store: FarmStore
+    @AppStorage("dot-gold-sale-notes-v1") private var notesData = Data()
+    @State private var gold = ""
+    @State private var unit: SaleGoldUnit = .billion
+    @State private var bars = ""
+    @State private var nrj = ""
+    @State private var note = ""
+    @State private var feedback = ""
+    @State private var deleteID: UUID?
+    @State private var showDelete = false
+    private enum SaleField: Hashable { case gold, bars, nrj, note }
+    @FocusState private var focused: SaleField?
+
+    private var notes: [GoldSaleNote] {
+        (try? JSONDecoder().decode([GoldSaleNote].self, from: notesData)) ?? []
+    }
+    private var calculation: GoldSaleCalculation? {
+        GoldSaleCalculation.make(cash: gold, unit: unit, bars: bars, nrj: nrj)
+    }
+    private var rates: Rates { store.data.rates }
+    private var canSave: Bool { (calculation?.totalGold ?? 0) > 0 }
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                LazyVStack(spacing: 12) {
+                    calculatorCard
+                    notesCard
+                }.padding(12)
+            }
+            .background(canvas)
+            .navigationTitle("Bán vàng")
+            .navigationBarTitleDisplayMode(.inline)
+            .scrollDismissesKeyboard(.interactively)
+            .toolbar {
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Xong") { focused = nil }
+                }
+            }
+            .alert("Xóa ghi chú này?", isPresented: $showDelete) {
+                Button("Hủy", role: .cancel) { deleteID = nil }
+                Button("Xóa", role: .destructive) {
+                    if let id = deleteID { saveNotes(notes.filter { $0.id != id }) }
+                    deleteID = nil
+                }
+            } message: { Text("Thao tác này chỉ xóa ghi chú bán vàng trên iPhone.") }
+        }
+    }
+    private var calculatorCard: some View {
+        Card {
+            HStack {
+                Text("Máy tính bán vàng").font(.headline).foregroundColor(navy)
+                Spacer()
+                Text("x" + number(rates.goldX, decimals: 2))
+                    .font(.subheadline.weight(.semibold)).foregroundColor(blue)
+            }
+            Metric(label: "1 tỷ vàng", value: money(rates.goldValue(1_000_000_000)))
+            Divider()
+            Group {
+                Text("Vàng lẻ").font(.subheadline.weight(.semibold)).foregroundColor(navy)
+                Picker("Đơn vị vàng", selection: $unit) {
+                    ForEach(SaleGoldUnit.allCases) { value in Text(value.rawValue).tag(value) }
+                }.pickerStyle(.segmented)
+                TextField(unit == .billion ? "Ví dụ: 1,5" : unit == .million ? "Ví dụ: 500" : "Ví dụ: 1000000000", text: $gold)
+                    .keyboardType(unit == .exact ? .numberPad : .decimalPad)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($focused, equals: .gold)
+                HStack(alignment: .top, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("Thỏi NRJ").font(.subheadline.weight(.semibold)).foregroundColor(navy)
+                        TextField("0", text: $nrj).keyboardType(.numberPad)
+                            .textFieldStyle(.roundedBorder).focused($focused, equals: .nrj)
+                        Text("195 triệu / thỏi").font(.caption).foregroundColor(.secondary)
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("Thỏi vàng").font(.subheadline.weight(.semibold)).foregroundColor(navy)
+                        TextField("0", text: $bars).keyboardType(.numberPad)
+                            .textFieldStyle(.roundedBorder).focused($focused, equals: .bars)
+                        Text("36,9 triệu / thỏi").font(.caption).foregroundColor(.secondary)
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            Divider()
+            if let sale = calculation {
+                Metric(label: "Tổng vàng quy đổi", value: DotDisplay.fullNumber(Double(sale.totalGold)))
+                Text("Số tiền bán được").font(.caption.weight(.semibold)).foregroundColor(.secondary)
+                Text(money(sale.vnd(rate: rates)))
+                    .font(.title.weight(.bold)).foregroundColor(.green)
+                    .monospacedDigit().fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text("Kiểm tra lại số vàng và số thỏi. Số thỏi phải là số nguyên không âm.")
+                    .font(.caption).foregroundColor(.orange)
+            }
+            Group {
+                TextField("Ghi chú (khách, nội dung giao dịch…)", text: $note, axis: .vertical)
+                    .lineLimit(2...4).textFieldStyle(.roundedBorder).focused($focused, equals: .note)
+                HStack(spacing: 10) {
+                    Button {
+                        guard let sale = calculation else { return }
+                        UIPasteboard.general.string = noteText(sale: sale, rateX: rates.goldX, amount: sale.vnd(rate: rates), note: note)
+                        focused = nil
+                        feedback = "Đã sao chép."
+                    } label: {
+                        Label("Sao chép", systemImage: "doc.on.doc").frame(maxWidth: .infinity)
+                    }.buttonStyle(.bordered).disabled(!canSave)
+                    Button {
+                        guard let sale = calculation, sale.totalGold > 0 else { return }
+                        let entry = GoldSaleNote(sale: sale, rate: rates, note: note.trimmingCharacters(in: .whitespacesAndNewlines))
+                        if saveNotes([entry] + notes) {
+                            resetForm()
+                            feedback = "Đã lưu ghi chú."
+                        }
+                    } label: {
+                        Label("Lưu ghi chú", systemImage: "square.and.arrow.down").frame(maxWidth: .infinity)
+                    }.buttonStyle(.borderedProminent).disabled(!canSave)
+                }
+                Button("Xóa ô nhập") { resetForm(); feedback = "" }.font(.caption)
+                if !feedback.isEmpty { Text(feedback).font(.caption).foregroundColor(.secondary) }
+            }
+        }
+    }
+    private var notesCard: some View {
+        Card {
+            HStack {
+                Text("Ghi chú bán vàng").font(.headline).foregroundColor(navy)
+                Spacer()
+                Text("\(notes.count)").font(.caption).foregroundColor(.secondary)
+            }
+            if notes.isEmpty {
+                Text("Chưa có ghi chú. Bấm Lưu ghi chú sau khi tính tiền bán.")
+                    .font(.subheadline).foregroundColor(.secondary)
+            } else {
+                ForEach(notes) { entry in
+                    VStack(alignment: .leading, spacing: 5) {
+                        Divider()
+                        HStack(alignment: .firstTextBaseline) {
+                            Text(money(entry.amountVND)).font(.headline).foregroundColor(.green)
+                            Spacer()
+                            Text(entry.createdAt.formatted(date: .abbreviated, time: .shortened))
+                                .font(.caption).foregroundColor(.secondary)
+                        }
+                        Metric(label: "Tổng vàng • x" + number(entry.rateX, decimals: 2), value: DotDisplay.fullNumber(Double(entry.sale.totalGold)))
+                        Text("Vàng: \(DotDisplay.fullNumber(Double(entry.sale.cash))) • NRJ: \(entry.sale.nrj) • TV: \(entry.sale.bars)")
+                            .font(.caption).foregroundColor(.secondary)
+                        if !entry.note.isEmpty { Text(entry.note).font(.subheadline).foregroundColor(navy) }
+                        HStack {
+                            Button("Sao chép") {
+                                UIPasteboard.general.string = noteText(sale: entry.sale, rateX: entry.rateX, amount: entry.amountVND, note: entry.note)
+                            }.buttonStyle(.bordered)
+                            Spacer()
+                            Button("Xóa", role: .destructive) {
+                                deleteID = entry.id
+                                showDelete = true
+                            }.buttonStyle(.bordered)
+                        }.font(.caption)
+                    }
+                }
+            }
+        }
+    }
+    @discardableResult private func saveNotes(_ value: [GoldSaleNote]) -> Bool {
+        guard let encoded = try? JSONEncoder().encode(value) else { feedback = "Không lưu được ghi chú."; return false }
+        notesData = encoded
+        return true
+    }
+    private func resetForm() {
+        gold = ""; bars = ""; nrj = ""; note = ""; focused = nil
+    }
+    private func noteText(sale: GoldSaleCalculation, rateX: Double, amount: Double, note: String) -> String {
+        var text = "Vàng: \(DotDisplay.fullNumber(Double(sale.cash))) | NRJ: \(sale.nrj) | Thỏi vàng: \(sale.bars)\nTổng: \(DotDisplay.fullNumber(Double(sale.totalGold))) vàng | x\(number(rateX, decimals: 2))\nTiền bán: \(money(amount))"
+        if !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { text += "\nGhi chú: " + note }
+        return text
     }
 }
 
@@ -2259,7 +2548,7 @@ struct DotLiveScreen: View {
                     } else {
                         status
                         if let snapshot = live.snapshot, snapshot.running {
-                            if page == .summary { goldTotal(snapshot); dailyCard(snapshot) }
+                            if page == .summary { goldTotal(snapshot) }
                             if snapshot.accounts.isEmpty {
                                 Text("Chưa có tài khoản trong RuntimeStats.").font(.subheadline).foregroundColor(.secondary)
                             } else {
@@ -2303,20 +2592,28 @@ struct DotLiveScreen: View {
             Text("\(rates.count)/\(snapshot.accounts.count) acc có số liệu mới")
                 .font(.caption).foregroundColor(rates.count == snapshot.accounts.count ? .secondary : .orange)
             Divider()
-            Text("Tổng vàng — Thống kê tool cày vàng").font(.caption.weight(.semibold)).foregroundColor(.secondary)
-            if let gold = snapshot.statsGold, gold >= 0, let readAt = snapshot.statsReadAt, readAt > 0 {
-                Text(DotDisplay.fullNumber(Double(gold))).font(.title2.weight(.bold)).foregroundColor(navy).monospacedDigit()
+            Text("Tổng vàng hiện có").font(.caption.weight(.semibold)).foregroundColor(.secondary)
+            if let holding = snapshot.currentGoldHolding {
+                Text((holding.estimate ? "~" : "") + DotDisplay.fullNumber(Double(holding.amount)))
+                    .font(.title2.weight(.bold)).foregroundColor(navy).monospacedDigit()
                     .fixedSize(horizontal: false, vertical: true)
-                let age = max(0, (snapshot.generatedAt - readAt) / 1000)
-                Text(age > 180 ? "Dữ liệu cũ: đọc \(age)s trước" : "Đọc \(age)s trước")
-                    .font(.caption).foregroundColor(age > 180 ? .orange : .secondary)
+                Text("Giá trị bán hiện tại • x" + number(store.data.rates.goldX, decimals: 2))
+                    .font(.caption.weight(.medium)).foregroundColor(.secondary)
+                Text(money(store.data.rates.goldValue(Double(holding.amount))))
+                    .font(.title2.weight(.bold)).foregroundColor(.green).monospacedDigit()
+                    .fixedSize(horizontal: false, vertical: true)
+                if holding.estimate {
+                    Text("Ước tính, chưa đọc được tổng chính thức.").font(.caption).foregroundColor(.orange)
+                } else if let readAt = holding.readAt, readAt > 0 {
+                    let age = max(0, (snapshot.generatedAt - readAt) / 1000)
+                    Text(age > 180 ? "Dữ liệu cũ: đọc \(age)s trước" : "Đọc \(age)s trước")
+                        .font(.caption).foregroundColor(age > 180 ? .orange : .secondary)
+                } else {
+                    Text("Chưa xác định thời điểm đọc.").font(.caption).foregroundColor(.secondary)
+                }
             } else {
                 Text("—").font(.title2.weight(.bold)).foregroundColor(.secondary)
-                if let estimate = snapshot.estimatedStatsGold, estimate >= 0 {
-                    Text("Ước tính: " + DotDisplay.fullNumber(Double(estimate))).font(.caption).foregroundColor(.orange)
-                } else {
-                    Text("Chưa đọc được Thống kê.").font(.caption).foregroundColor(.orange)
-                }
+                Text("Đang chờ tổng vàng từ VPS.").font(.caption).foregroundColor(.orange)
             }
             if let cash = snapshot.statsCashGold, cash >= 0,
                let bars = snapshot.statsGoldBars, bars >= 0,
@@ -2332,43 +2629,7 @@ struct DotLiveScreen: View {
                 Text("\(snapshot.statsRowsRead ?? 0) dòng đã đọc" + (snapshot.statsRowsComplete == true ? "" : " • chưa đủ") + (age > 180 ? " • dữ liệu cũ" : ""))
                     .font(.caption).foregroundColor(age > 180 || snapshot.statsRowsComplete != true ? .orange : .secondary)
             }
-            if let gold = snapshot.statsGold, gold >= 0 {
-                Divider()
-                Metric(label: "Giá bán theo x" + number(store.data.rates.goldX, decimals: 2), value: money(store.data.rates.goldValue(Double(gold))))
-            }
         }
-    }
-    private func dailyCard(_ snapshot: DotLiveSnapshot) -> some View {
-        Card {
-            Text("Dự kiến bán vàng hết ngày").font(.headline).foregroundColor(navy)
-            if let forecast = DailyForecast.make(snapshot, rates: store.data.rates) {
-                Text(money(forecast.grossVND)).font(.title2.weight(.bold))
-                    .monospacedDigit().foregroundColor(.green)
-                Text("Tổng thu dự kiến • x" + number(store.data.rates.goldX, decimals: 2))
-                    .font(.caption).foregroundColor(.secondary)
-                Divider()
-                dailyLine("Vàng dự kiến", DotDisplay.fullNumber(forecast.gold))
-                dailyLine("Đã up hôm nay", DotDisplay.fullNumber(forecast.actualGold))
-                dailyLine("Tổng giờ up các acc", number(forecast.accountHours, decimals: 1) + " giờ")
-                dailyLine("Còn đến 00:00 (VN)", number(forecast.remainingHours, decimals: 1) + " giờ")
-                dailyLine("Tốc độ hiện tại", DotDisplay.fullNumber(forecast.currentRate) + "/giờ")
-                if forecast.partial {
-                    Text("Dữ liệu hôm nay chưa đầy đủ. Dự báo chỉ dựa trên phần đã ghi nhận.")
-                        .font(.caption).foregroundColor(.orange)
-                }
-                Text("Giả sử các acc đang up giữ nguyên tốc độ đến hết ngày. Chưa trừ chi phí.")
-                    .font(.caption).foregroundColor(.secondary)
-            } else {
-                Text("Chưa có dữ liệu hôm nay. Cập nhật Dot Agent v1.7.5 trên VPS.")
-                    .font(.caption).foregroundColor(.orange)
-            }
-        }
-    }
-    private func dailyLine(_ label: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(label).font(.caption).foregroundColor(.secondary)
-            Text(value).font(.subheadline.weight(.semibold)).monospacedDigit()
-        }.frame(maxWidth: .infinity, alignment: .leading)
     }
     private func accounts(_ snapshot: DotLiveSnapshot) -> some View {
         VStack(spacing: 10) {
