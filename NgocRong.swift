@@ -666,6 +666,8 @@ private struct ItemAlertRecord: Codable {
     private var scope: String?
     private var updateTask: Task<Void, Never>?
     private var revision = UUID()
+    private var launchPermissionChecked = false
+    private var requestingPermission = false
     private init() {
         if let data = UserDefaults.standard.data(forKey: preferencesKey),
            let saved = try? JSONDecoder().decode(ItemAlertPreferences.self, from: data) {
@@ -722,9 +724,38 @@ private struct ItemAlertRecord: Codable {
         default: permission = "Chưa cấp quyền"
         }
     }
-    func requestPermission() async {
-        do { _ = try await center.requestAuthorization(options: [.alert, .sound, .badge]) }
-        catch { status = "Không xin được quyền thông báo" }
+    // Run when the app's root first appears: iOS itself displays its native
+    // Allow / Don't Allow notification dialog. Never request again after a
+    // decision; respect settings from previous installations or updates.
+    func prepareOnLaunch() async {
+        guard !launchPermissionChecked else { return }
+        launchPermissionChecked = true
+        let existing = await center.notificationSettings()
+        if existing.authorizationStatus == .notDetermined {
+            await requestPermission(enableIfGranted: true)
+        } else {
+            await checkPermission()
+            if UserDefaults.standard.data(forKey: preferencesKey) == nil,
+               [.authorized, .provisional, .ephemeral].contains(existing.authorizationStatus) {
+                preferences.enabled = true
+            }
+            reschedule()
+        }
+    }
+    func requestPermission(enableIfGranted: Bool = false) async {
+        guard !requestingPermission else { return }
+        requestingPermission = true
+        defer { requestingPermission = false }
+        do {
+            let current = await center.notificationSettings()
+            let granted: Bool
+            if current.authorizationStatus == .notDetermined {
+                granted = try await center.requestAuthorization(options: [.alert, .sound, .badge])
+            } else {
+                granted = [.authorized, .provisional, .ephemeral].contains(current.authorizationStatus)
+            }
+            if enableIfGranted && granted { preferences.enabled = true }
+        } catch { status = "Không xin được quyền thông báo" }
         await checkPermission()
         reschedule()
     }
@@ -877,14 +908,14 @@ private struct ItemAlertRecord: Codable {
     var body: some View {
         Section("Thông báo item") {
             Toggle("Nhận thông báo", isOn: Binding(get: { alerts.preferences.enabled }, set: { alerts.setEnabled($0) }))
-            if alerts.preferences.enabled {
-                Text(alerts.permission).font(.caption).foregroundColor(.secondary)
-                Button("Cấp quyền / kiểm tra quyền") { Task { await alerts.requestPermission() } }
-                if alerts.permission.contains("Đã tắt") {
-                    Button("Mở cài đặt iPhone") {
-                        if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
-                    }
+            Text(alerts.permission).font(.caption).foregroundColor(.secondary)
+            if alerts.permission.contains("Đã tắt") {
+                Button("Mở cài đặt iPhone") {
+                    if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
                 }
+            }
+            if alerts.preferences.enabled {
+                Button("Cấp quyền / kiểm tra quyền") { Task { await alerts.requestPermission() } }
                 Picker("Báo trước", selection: $alerts.preferences.warnMinutes) {
                     Text("Không báo trước").tag(0)
                     Text("30 phút").tag(30)
@@ -1071,6 +1102,7 @@ struct RootView: View {
                 .tabItem { Label("Cài đặt", systemImage: "gearshape.fill") }
         }
         .tint(blue)
+        .task { await ItemAlerts.shared.prepareOnLaunch() }
         .task {
             if !restored {
                 restored = true
