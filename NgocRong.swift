@@ -361,6 +361,99 @@ enum WarehouseCache {
     }
 }
 
+// MARK: - Item depletion reminders based on a confirmed VPS snapshot
+enum AlertItem: String, Codable, CaseIterable, Identifiable {
+    case rage, food, evil, e10, clover, mask
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .rage: return "Cuồng nộ"
+        case .food: return "Thức ăn"
+        case .evil: return "Năng lượng tà ác"
+        case .e10: return "Năng lượng E10"
+        case .clover: return "Cỏ bốn lá"
+        case .mask: return "Khẩu trang"
+        }
+    }
+    static func classify(_ item: DotLiveItem) -> AlertItem? {
+        let n = DotDisplay.normalized(item.kind)
+        if item.id == 381 || n == "cuong no" { return .rage }
+        if DotDisplay.isFood(item) || n == "thuc an" { return .food }
+        if item.id == 2098 || n.contains("ta ac") { return .evil }
+        if n.range(of: #"(^|[^a-z0-9])e10([^a-z0-9]|$)"#, options: .regularExpression) != nil { return .e10 }
+        if item.id == 1635 || n == "co bon la" || n == "co 4 la" { return .clover }
+        if item.id == 764 || n == "khau trang" { return .mask }
+        return nil
+    }
+    var secondsPerItem: Double { self == .clover || self == .mask ? 1800 : 600 }
+}
+struct ItemAlertPreferences: Codable, Equatable {
+    var enabled = false
+    var selected = Set(AlertItem.allCases)
+    var warnMinutes = 60
+    var empty = true
+    var sound = true
+}
+struct ItemAlertPlan {
+    let account: String
+    let displayName: String
+    let item: AlertItem
+    let warning: Bool
+    let quantity: Int64
+    let due: Date
+    var title: String { (warning ? "Sắp hết (dự kiến): " : "Dự kiến hết: ") + item.label }
+    var body: String {
+        displayName + " • " + (warning ? "Cần kiểm tra và bổ sung item." : "Kho có thể đã hết item.") +
+        " Theo lần đồng bộ gần nhất, giả sử vẫn up liên tục."
+    }
+}
+enum ItemAlertPlanner {
+    static func active(_ account: DotLiveAccount, timestamp: Int64) -> Bool {
+        let s = DotDisplay.normalized(account.status)
+        let age = timestamp - account.updatedAt
+        return age >= -5_000 && age <= 180_000 &&
+            (s.contains("dang danh quai") || s.contains("dang up") || s.contains("dang train") || s == "online")
+            && !s.contains("offline") && !s.contains("chua ket noi")
+    }
+    static func make(_ snapshot: DotLiveSnapshot, preferences: ItemAlertPreferences, now: Date) -> [ItemAlertPlan] {
+        let nowMS = Int64(now.timeIntervalSince1970 * 1000)
+        guard preferences.enabled, snapshot.running, snapshot.generatedAt > 0,
+              snapshot.generatedAt <= nowMS + 60_000, nowMS - snapshot.generatedAt <= 300_000 else { return [] }
+        let warning = Double(max(0, min(1440, preferences.warnMinutes))) * 60
+        var result: [ItemAlertPlan] = []
+        let nameCounts = Dictionary(grouping: snapshot.accounts, by: \.name)
+        for (index, account) in snapshot.accounts.enumerated() {
+            guard nameCounts[account.name]?.count == 1, active(account, timestamp: snapshot.generatedAt), account.autoVerified == true,
+                  account.autoLimited != true, let stock = account.autoItems, !stock.isEmpty else { continue }
+            let name = account.name.contains("@") || account.name.isEmpty ? "Tài khoản " + String(index + 1) : account.name
+            for kind in preferences.selected {
+                let group = stock.filter { AlertItem.classify($0) == kind }
+                // Missing item is unknown, not zero. Do not notify on incomplete data.
+                guard !group.isEmpty, Set(group.map(\.key)).count == group.count else { continue }
+                var q: Int64 = 0
+                var oldest = snapshot.generatedAt
+                var valid = true
+                for item in group {
+                    guard let count = item.quantity, count >= 0, count <= 1_000_000_000,
+                          item.readAt > 0, item.readAt <= snapshot.generatedAt + 5_000,
+                          snapshot.generatedAt - item.readAt <= 600_000 else { valid = false; break }
+                    q += count
+                    oldest = min(oldest, item.readAt)
+                }
+                guard valid else { continue }
+                let end = Date(timeIntervalSince1970: Double(oldest) / 1000).addingTimeInterval(min(Double(q) * kind.secondsPerItem, 100_000_000))
+                if preferences.empty {
+                    result.append(ItemAlertPlan(account: account.name, displayName: name, item: kind, warning: false, quantity: q, due: end))
+                }
+                if warning > 0 && q > 0 && end.timeIntervalSince(now) > 30 {
+                    result.append(ItemAlertPlan(account: account.name, displayName: name, item: kind, warning: true, quantity: q, due: end.addingTimeInterval(-warning)))
+                }
+            }
+        }
+        return result.sorted { $0.due < $1.due }
+    }
+}
+
 #if SELF_TEST
 @main struct FarmSelfTests {
     static func near(_ a: Double, _ b: Double) {
@@ -459,6 +552,30 @@ enum WarehouseCache {
         let old = Data(#"{"schema":1,"running":true,"generatedAt":1,"accounts":[]}"#.utf8)
         let oldSnapshot = try JSONDecoder().decode(DotLiveSnapshot.self, from: old)
         precondition(oldSnapshot.statsGold == nil)
+        let alertNow = Date(timeIntervalSince1970: 1_800_000_000)
+        let ms: Int64 = 1_800_000_000_000
+        let fixture = """
+        {"schema":1,"running":true,"generatedAt":\(ms),"accounts":[
+        {"name":"A","status":"Đang đánh quái","goldPerHour":"1b","updatedAt":\(ms),"items":[],"autoVerified":true,"autoLimited":false,"autoItems":[
+        {"id":381,"kind":"Cuồng nộ","quantity":12,"minutesPerItem":10,"readAt":\(ms)},
+        {"id":663,"kind":"Bánh Pudding","quantity":0,"minutesPerItem":10,"readAt":\(ms)},
+        {"id":764,"kind":"Khẩu trang","quantity":null,"minutesPerItem":30,"readAt":\(ms)}]},
+        {"name":"B","status":"OFFLINE","goldPerHour":"0","updatedAt":\(ms),"items":[],"autoVerified":true,"autoLimited":false,"autoItems":[{"id":381,"kind":"Cuồng nộ","quantity":0,"minutesPerItem":10,"readAt":\(ms)}]},
+        {"name":"C","status":"Đang đánh quái","goldPerHour":"1b","updatedAt":\(ms),"items":[],"autoVerified":true,"autoLimited":true,"autoItems":[{"id":381,"kind":"Cuồng nộ","quantity":0,"minutesPerItem":10,"readAt":\(ms)}]}]}
+        """
+        let alertSnapshot = try JSONDecoder().decode(DotLiveSnapshot.self, from: Data(fixture.utf8))
+        var alertPrefs = ItemAlertPreferences()
+        precondition(ItemAlertPlanner.make(alertSnapshot, preferences: alertPrefs, now: alertNow).isEmpty)
+        alertPrefs.enabled = true
+        let plans = ItemAlertPlanner.make(alertSnapshot, preferences: alertPrefs, now: alertNow)
+        precondition(plans.count == 3 && plans.allSatisfy { $0.account == "A" })
+        precondition(plans.first(where: { $0.item == .rage && $0.warning })?.due == alertNow.addingTimeInterval(3600))
+        precondition(plans.first(where: { $0.item == .rage && !$0.warning })?.due == alertNow.addingTimeInterval(7200))
+        precondition(plans.first(where: { $0.item == .food })?.due == alertNow)
+        alertPrefs.selected = [.mask]
+        precondition(ItemAlertPlanner.make(alertSnapshot, preferences: alertPrefs, now: alertNow).isEmpty)
+        alertPrefs.selected = [.rage]
+        precondition(ItemAlertPlanner.make(alertSnapshot, preferences: alertPrefs, now: alertNow.addingTimeInterval(600)).isEmpty)
         let newer = Data(#"{"schema":1,"running":true,"generatedAt":2,"accounts":[],"statsGold":135578531528,"statsReadAt":1}"#.utf8)
         let newSnapshot = try JSONDecoder().decode(DotLiveSnapshot.self, from: newer)
         precondition(newSnapshot.statsGold == 135578531528)
@@ -500,6 +617,300 @@ enum WarehouseCache {
 import SwiftUI
 import CryptoKit
 import Security
+// MARK: - Local notifications (scheduled by iOS, no APNs required)
+import UserNotifications
+import UIKit
+
+final class ItemNotificationDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
+    func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        UNUserNotificationCenter.current().delegate = self
+        return true
+    }
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler([.banner, .list, .sound])
+    }
+}
+
+private struct ItemAlertRecord: Codable {
+    let scope: String
+    let account: String
+    let item: AlertItem
+    let warning: Bool
+    let due: Date
+    let quantity: Int64
+}
+@MainActor final class ItemAlerts: ObservableObject {
+    static let shared = ItemAlerts()
+    private let center = UNUserNotificationCenter.current()
+    private let preferencesKey = "dot-item-alert-preferences-v1"
+    private let recordsKey = "dot-item-alert-records-v1"
+    private let prefix = "dot.item.alert."
+    @Published var preferences = ItemAlertPreferences() {
+        didSet {
+            guard oldValue != preferences else { return }
+            if let data = try? JSONEncoder().encode(preferences) {
+                UserDefaults.standard.set(data, forKey: preferencesKey)
+            }
+            if oldValue.warnMinutes != preferences.warnMinutes {
+                let ids = records.filter { $0.value.warning }.map(\.key)
+                remove(ids)
+            }
+            reschedule()
+        }
+    }
+    @Published private(set) var permission = "Chưa kiểm tra quyền"
+    @Published private(set) var status = "Chưa có lịch thông báo"
+    private var records: [String: ItemAlertRecord] = [:]
+    private var snapshot: DotLiveSnapshot?
+    private var scope: String?
+    private var updateTask: Task<Void, Never>?
+    private var revision = UUID()
+    private init() {
+        if let data = UserDefaults.standard.data(forKey: preferencesKey),
+           let saved = try? JSONDecoder().decode(ItemAlertPreferences.self, from: data) {
+            preferences = saved
+        }
+        if let data = UserDefaults.standard.data(forKey: recordsKey),
+           let saved = try? JSONDecoder().decode([String: ItemAlertRecord].self, from: data) {
+            records = saved
+        }
+    }
+    private func saveRecords() {
+        if let data = try? JSONEncoder().encode(records) { UserDefaults.standard.set(data, forKey: recordsKey) }
+    }
+    private func remove(_ ids: [String]) {
+        guard !ids.isEmpty else { return }
+        center.removePendingNotificationRequests(withIdentifiers: ids)
+        center.removeDeliveredNotifications(withIdentifiers: ids)
+        for id in ids { records.removeValue(forKey: id) }
+        saveRecords()
+    }
+    func changeScope(_ key: String) {
+        if scope != key {
+            snapshot = nil
+            scope = key
+            remove(records.filter { $0.value.scope != key }.map(\.key))
+            reschedule()
+        }
+    }
+    func disconnected() {
+        snapshot = nil
+        scope = nil
+        revision = UUID()
+        remove(Array(records.keys))
+        center.removePendingNotificationRequests(withIdentifiers: [prefix + "test"])
+        reschedule()
+        status = "Đã ngắt kết nối và hủy lịch"
+    }
+    func receive(_ value: DotLiveSnapshot, scope key: String) {
+        if scope != key { changeScope(key) }
+        snapshot = value
+        reschedule()
+    }
+    func setEnabled(_ enabled: Bool) {
+        preferences.enabled = enabled
+        if enabled {
+            Task { await requestPermission() }
+        }
+    }
+    func checkPermission() async {
+        let current = await center.notificationSettings()
+        switch current.authorizationStatus {
+        case .authorized, .provisional, .ephemeral: permission = "Đã cho phép"
+        case .denied: permission = "Đã tắt quyền trong Cài đặt iPhone"
+        default: permission = "Chưa cấp quyền"
+        }
+    }
+    func requestPermission() async {
+        do { _ = try await center.requestAuthorization(options: [.alert, .sound, .badge]) }
+        catch { status = "Không xin được quyền thông báo" }
+        await checkPermission()
+        reschedule()
+    }
+    private func makeID(scope: String, plan: ItemAlertPlan) -> String {
+        let key = scope + "|" + plan.account + "|" + plan.item.rawValue + (plan.warning ? "|warn" : "|empty")
+        return prefix + SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", Int($0)) }.joined()
+    }
+    private func reschedule() {
+        revision = UUID()
+        guard updateTask == nil else { return }
+        updateTask = Task {
+            while true {
+                let current = revision
+                await reconcile(current)
+                if current == revision { break }
+            }
+            updateTask = nil
+        }
+    }
+    private func reconcile(_ current: UUID) async {
+        let prefs = preferences
+        let pending = await center.pendingNotificationRequests()
+        guard current == revision, !Task.isCancelled else { return }
+        let ourPending = Set(pending.map(\.identifier).filter { $0.hasPrefix(prefix) })
+        // Orphan requests can remain after interruption between add and save;
+        // only remove our namespaced forecasts, not unrelated notifications.
+        let orphans = ourPending.filter { $0 != prefix + "test" && records[$0] == nil }
+        center.removePendingNotificationRequests(withIdentifiers: Array(orphans))
+        if !prefs.enabled {
+            remove(Array(Set(records.keys).union(ourPending)))
+            status = "Thông báo đang tắt"
+            return
+        }
+        remove(records.filter {
+            !prefs.selected.contains($0.value.item) ||
+            ($0.value.warning ? prefs.warnMinutes <= 0 : !prefs.empty)
+        }.map(\.key))
+        let auth = await center.notificationSettings()
+        guard current == revision, !Task.isCancelled else { return }
+        guard [.authorized, .provisional, .ephemeral].contains(auth.authorizationStatus) else {
+            status = "Cần cấp quyền thông báo"
+            return
+        }
+        guard let snapshot = snapshot, let scope = scope else {
+            status = "Mở app và đồng bộ VPS để tạo lịch"
+            return
+        }
+        let now = Date()
+        let nowMS = Int64(now.timeIntervalSince1970 * 1000)
+        guard snapshot.generatedAt > 0, snapshot.generatedAt <= nowMS + 60_000,
+              nowMS - snapshot.generatedAt <= 300_000 else {
+            status = "Dữ liệu VPS cũ; giữ lịch đã hẹn"
+            return
+        }
+        if !snapshot.running {
+            remove(records.filter { $0.value.scope == scope }.map(\.key))
+            status = "Dot đang dừng; đã hủy lịch"
+            return
+        }
+        let stopped = Set(snapshot.accounts.filter {
+            let age = snapshot.generatedAt - $0.updatedAt
+            return age >= -5_000 && age <= 180_000 && !ItemAlertPlanner.active($0, timestamp: snapshot.generatedAt)
+        }.map(\.name))
+        remove(records.filter { $0.value.scope == scope && stopped.contains($0.value.account) }.map(\.key))
+        var allPrefs = prefs
+        allPrefs.empty = true
+        let completePlans = ItemAlertPlanner.make(snapshot, preferences: allPrefs, now: now)
+        let validWarningIDs = Set(completePlans.filter { $0.warning }.map { makeID(scope: scope, plan: $0) })
+        let observedEmptyIDs = Set(completePlans.filter { !$0.warning }.map { plan in
+            makeID(scope: scope, plan: ItemAlertPlan(account: plan.account, displayName: plan.displayName,
+                item: plan.item, warning: true, quantity: plan.quantity, due: plan.due))
+        })
+        remove(records.filter { key, record in
+            record.warning && observedEmptyIDs.contains(key) && !validWarningIDs.contains(key)
+        }.map(\.key))
+        let plans = completePlans.filter { $0.warning || prefs.empty }
+        var planIDs = Set<String>()
+        var scheduled = 0
+        var failed = 0
+        for plan in plans {
+            guard current == revision, !Task.isCancelled else { return }
+            let id = makeID(scope: scope, plan: plan)
+            guard planIDs.insert(id).inserted else { continue }
+            if let old = records[id], old.due <= now, plan.quantity <= old.quantity { continue }
+            if scheduled >= 60 { continue } // iOS has a bounded local notification queue
+            // Replenished stock is a new cycle. A delivered event is only rearmed
+            // after its observed quantity has increased, avoiding refresh spam.
+            let fire = max(now.addingTimeInterval(2), plan.due)
+            if let old = records[id], ourPending.contains(id),
+               pending.first(where: { $0.identifier == id }).map({ ($0.content.sound != nil) == prefs.sound }) == true,
+               abs(old.due.timeIntervalSince(fire)) < 60 {
+                scheduled += 1
+                continue
+            }
+            let content = UNMutableNotificationContent()
+            content.title = plan.title
+            content.body = plan.body
+            content.sound = prefs.sound ? .default : nil
+            content.threadIdentifier = "dot-item-" + plan.item.rawValue
+            let trigger = UNTimeIntervalNotificationTrigger(timeInterval: max(1, fire.timeIntervalSinceNow), repeats: false)
+            do {
+                try await center.add(UNNotificationRequest(identifier: id, content: content, trigger: trigger))
+                guard current == revision, !Task.isCancelled else {
+                    // Work is serial. Undo this outdated request, then let the
+                    // latest settings reconcile it without a force-quit race.
+                    center.removePendingNotificationRequests(withIdentifiers: [id])
+                    return
+                }
+                records[id] = ItemAlertRecord(scope: scope, account: plan.account, item: plan.item,
+                                              warning: plan.warning, due: fire, quantity: plan.quantity)
+                saveRecords()
+                scheduled += 1
+            } catch { failed += 1 }
+        }
+        // Keep at most the earliest 60 of every pending forecast, including
+        // older incomplete readings. Never treat a missing row as zero.
+        let actual = await center.pendingNotificationRequests()
+        guard current == revision, !Task.isCancelled else { return }
+        let ordered = actual.filter { $0.identifier.hasPrefix(prefix) && $0.identifier != prefix + "test" }
+            .sorted { (records[$0.identifier]?.due ?? .distantFuture) < (records[$1.identifier]?.due ?? .distantFuture) }
+        remove(ordered.dropFirst(60).map(\.identifier))
+        // Retain delivered records for deduplication; trim very old entries.
+        let liveIDs = Set(ordered.prefix(60).map(\.identifier))
+        records = records.filter { liveIDs.contains($0.key) || $0.value.due > now.addingTimeInterval(-7 * 86400) }
+        saveRecords()
+        let count = min(60, ordered.count)
+        status = failed > 0 ? "Đã hẹn \(count); lỗi \(failed) lịch" :
+            count > 0 ? "Đã hẹn \(count) thông báo dự kiến" : "Chưa có lịch từ item đã xác nhận"
+    }
+    func testNotification() async {
+        let settings = await center.notificationSettings()
+        guard preferences.enabled, [.authorized, .provisional, .ephemeral].contains(settings.authorizationStatus) else {
+            status = "Hãy bật và cấp quyền trước"
+            return
+        }
+        let content = UNMutableNotificationContent()
+        content.title = "Ngọc Rồng • Thông báo thử"
+        content.body = "Thông báo hoạt động ngay cả khi bạn đóng app sau khi hẹn."
+        content.sound = preferences.sound ? .default : nil
+        do {
+            try await center.add(UNNotificationRequest(identifier: prefix + "test", content: content,
+                trigger: UNTimeIntervalNotificationTrigger(timeInterval: 5, repeats: false)))
+            status = "Thông báo thử sau 5 giây"
+        } catch { status = "Không gửi được thông báo thử" }
+    }
+}
+
+@MainActor struct ItemNotificationSection: View {
+    @ObservedObject var alerts = ItemAlerts.shared
+    var body: some View {
+        Section("Thông báo item") {
+            Toggle("Nhận thông báo", isOn: Binding(get: { alerts.preferences.enabled }, set: { alerts.setEnabled($0) }))
+            if alerts.preferences.enabled {
+                Text(alerts.permission).font(.caption).foregroundColor(.secondary)
+                Button("Cấp quyền / kiểm tra quyền") { Task { await alerts.requestPermission() } }
+                if alerts.permission.contains("Đã tắt") {
+                    Button("Mở cài đặt iPhone") {
+                        if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+                    }
+                }
+                Picker("Báo trước", selection: $alerts.preferences.warnMinutes) {
+                    Text("Không báo trước").tag(0)
+                    Text("30 phút").tag(30)
+                    Text("1 giờ").tag(60)
+                    Text("2 giờ").tag(120)
+                    Text("6 giờ").tag(360)
+                }
+                Toggle("Báo khi dự kiến hết", isOn: $alerts.preferences.empty)
+                Toggle("Âm thanh", isOn: $alerts.preferences.sound)
+                ForEach(AlertItem.allCases) { kind in
+                    Toggle(kind.label, isOn: Binding(get: { alerts.preferences.selected.contains(kind) },
+                        set: { on in
+                            if on { alerts.preferences.selected.insert(kind) }
+                            else { alerts.preferences.selected.remove(kind) }
+                        }))
+                }
+                Button("Thông báo thử sau 5 giây") { Task { await alerts.testNotification() } }
+                Text(alerts.status).font(.caption).foregroundColor(.secondary)
+            }
+            Text("Lịch dự kiến dựa trên số item đã đồng bộ và giả sử acc up liên tục. iOS vẫn hiển thị khi đóng app. Mở lại để cập nhật lịch; không phải cảnh báo trực tiếp từ VPS khi đã tắt app.")
+                .font(.caption).foregroundColor(.secondary)
+        }
+        .task { await alerts.checkPermission() }
+    }
+}
+
 
 // MARK: - Presentation helpers
 private let navy = Color(red: 0.10, green: 0.23, blue: 0.38)
@@ -631,6 +1042,7 @@ final class FarmStore: ObservableObject {
 }
 
 @main struct NgocRongApp: App {
+    @UIApplicationDelegateAdaptor(ItemNotificationDelegate.self) private var notificationDelegate
     @StateObject private var store = FarmStore()
     @Environment(\.scenePhase) private var scenePhase
     var body: some Scene {
@@ -1213,6 +1625,7 @@ struct SettingsScreen: View {
                     }.disabled((decimal(gold) ?? 0) < 0.001 || (decimal(gems) ?? 0) < 1)
                     if saved { Text("Đã lưu tỷ giá.").foregroundColor(.green) }
                 }
+                ItemNotificationSection()
                 UpdateSection()
                 Section("Cách tính") {
                     Text("So sánh up lấy tốc độ vàng và tên tài khoản trực tiếp từ VPS. Giờ up, ngọc và chi phí item/ngày là dữ liệu dự kiến bạn chỉnh riêng cho mỗi tài khoản.")
@@ -1382,7 +1795,7 @@ enum DotSecrets {
         return parts
     }
     func configure(ip: String, code: String) -> Bool {
-        disconnect()
+        disconnect(cancelAlerts: false)
         let clean = ip.trimmingCharacters(in: .whitespacesAndNewlines)
         let octets = clean.components(separatedBy: ".")
         guard octets.count == 4, octets.allSatisfy({ part in
@@ -1390,16 +1803,18 @@ enum DotSecrets {
             return String(n) == part
         }), let parts = Self.validPair(code),
               let url = URL(string: "https://" + clean + ":8443/snapshot") else {
-            message = "IP hoặc mã ghép nối không hợp lệ."; return false
+            ItemAlerts.shared.disconnected(); message = "IP hoặc mã ghép nối không hợp lệ."; return false
         }
         let scope = SHA256.hash(data: Data((clean + ":" + parts[0]).utf8))
             .map { String(format: "%02x", Int($0)) }.joined()
         let key = "dot-warehouse-v1-" + scope
         if key != warehouseKey { loadWarehouse(key) }
+        ItemAlerts.shared.changeScope(key)
         endpoint = url; pin = parts[0]; token = parts[1]; connected = true
         return true
     }
-    func disconnect() {
+    func disconnect(cancelAlerts: Bool = true) {
+        if cancelAlerts { ItemAlerts.shared.disconnected() }
         revision = UUID(); endpoint = nil; pin = ""; token = ""; snapshot = nil; busy = false; connected = false
         message = "Đã ngắt kết nối"
     }
@@ -1430,6 +1845,7 @@ enum DotSecrets {
             guard next.schema == 1 else { throw URLError(.cannotParseResponse) }
             snapshot = next
             storeWarehouse(next)
+            ItemAlerts.shared.receive(next, scope: warehouseKey)
             message = next.running ? "Đã đồng bộ lúc " + Date().formatted(date: .omitted, time: .shortened) : "Dot đang dừng"
         } catch {
             guard revision == r else { return }
@@ -1827,7 +2243,7 @@ struct DotLiveScreen: View {
             Text("\(rates.count)/\(snapshot.accounts.count) acc có số liệu mới")
                 .font(.caption).foregroundColor(rates.count == snapshot.accounts.count ? .secondary : .orange)
             Divider()
-            Text("Tổng vàng — Thống kê THANHLC").font(.caption.weight(.semibold)).foregroundColor(.secondary)
+            Text("Tổng vàng — Thống kê tool cày vàng").font(.caption.weight(.semibold)).foregroundColor(.secondary)
             if let gold = snapshot.statsGold, gold >= 0, let readAt = snapshot.statsReadAt, readAt > 0 {
                 Text(DotDisplay.fullNumber(Double(gold))).font(.title2.weight(.bold)).foregroundColor(navy).monospacedDigit()
                     .fixedSize(horizontal: false, vertical: true)
