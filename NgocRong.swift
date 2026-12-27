@@ -223,6 +223,11 @@ struct DotLiveAccount: Decodable, Identifiable {
     let pink: String?
     let goldEarned: String?
     let gold: String?
+    let goldCash: Int64?
+    let goldBars: Int64?
+    let nrjBars: Int64?
+    let totalGold: Int64?
+    let goldReadAt: Int64?
     let train: String?
     let location: String?
     let bag: String?
@@ -244,6 +249,14 @@ struct DotLiveSnapshot: Decodable {
     let accounts: [DotLiveAccount]
     let statsGold: Int64?
     let statsReadAt: Int64?
+    let estimatedStatsGold: Int64?
+    let statsCashGold: Int64?
+    let statsGoldBars: Int64?
+    let statsNrjBars: Int64?
+    let statsRowsGold: Int64?
+    let statsRowsRead: Int?
+    let statsRowsComplete: Bool?
+    let statsRowsReadAt: Int64?
     let dailyGold: Int64?
     let dailyActiveSeconds: Int64?
     let dailyStartAt: Int64?
@@ -579,6 +592,11 @@ enum ItemAlertPlanner {
         let newer = Data(#"{"schema":1,"running":true,"generatedAt":2,"accounts":[],"statsGold":135578531528,"statsReadAt":1}"#.utf8)
         let newSnapshot = try JSONDecoder().decode(DotLiveSnapshot.self, from: newer)
         precondition(newSnapshot.statsGold == 135578531528)
+        let iconStats = Data(#"{"schema":1,"running":true,"generatedAt":1000000,"statsGold":305626790403,"statsReadAt":1000000,"statsCashGold":14942267706,"statsGoldBars":400,"statsNrjBars":1415,"statsRowsGold":305627267706,"statsRowsRead":5,"statsRowsComplete":true,"statsRowsReadAt":1000000,"accounts":[{"name":"A","status":"Đang up vàng","goldPerHour":"1100000000","updatedAt":1000000,"goldCash":2314554685,"goldBars":200,"nrjBars":240,"totalGold":56494554685,"goldReadAt":1000000,"items":[]}]}"#.utf8)
+        let iconSnapshot = try! JSONDecoder().decode(DotLiveSnapshot.self, from: iconStats)
+        precondition(iconSnapshot.statsGold == 305626790403 && iconSnapshot.statsGoldBars == 400 && iconSnapshot.statsNrjBars == 1415)
+        precondition(iconSnapshot.accounts[0].goldCash == 2314554685 && iconSnapshot.accounts[0].goldBars == 200 && iconSnapshot.accounts[0].nrjBars == 240)
+        precondition(oldSnapshot.statsGoldBars == nil)
         let day: Int64 = 1_800_000_000_000
         let now = day + 43_200_000
         let sample = """
@@ -2068,7 +2086,17 @@ struct DotSummaryCard: View {
             Metric(label: "Ngọc xanh", value: account.gems ?? "—")
             Metric(label: "Ngọc hồng", value: account.pink ?? "—")
             if let earned = account.goldEarned, !earned.isEmpty { Metric(label: "Vàng đã up", value: DotDisplay.goldFull(earned)) }
-            if let gold = account.gold, !gold.isEmpty { Metric(label: "Vàng hiện có", value: DotDisplay.goldFull(gold)) }
+            if let cash = account.goldCash, cash >= 0 {
+                Metric(label: "Vàng hiện có", value: DotDisplay.fullNumber(Double(cash)))
+            } else if let gold = account.gold, !gold.isEmpty {
+                Metric(label: "Vàng hiện có", value: DotDisplay.goldFull(gold))
+            }
+            if let bars = account.goldBars, bars >= 0 { Metric(label: "Thỏi vàng", value: DotDisplay.fullNumber(Double(bars))) }
+            if let nrj = account.nrjBars, nrj >= 0 { Metric(label: "Thỏi NRJ", value: DotDisplay.fullNumber(Double(nrj))) }
+            if let total = account.totalGold, total >= 0 { Metric(label: "Tổng quy đổi", value: DotDisplay.fullNumber(Double(total))) }
+            if let readAt = account.goldReadAt, generatedAt - readAt > 180_000 {
+                Text("Số vàng/thỏi đã cũ.").font(.caption).foregroundColor(.orange)
+            }
             if let train = account.train, !train.isEmpty { Metric(label: "Đã train", value: train) }
             Divider()
         }
@@ -2284,8 +2312,29 @@ struct DotLiveScreen: View {
                     .font(.caption).foregroundColor(age > 180 ? .orange : .secondary)
             } else {
                 Text("—").font(.title2.weight(.bold)).foregroundColor(.secondary)
-                Text("Chưa đọc được Thống kê. Dùng Dot Agent v1.7 hoặc mở Thống kê trên VPS.")
-                    .font(.caption).foregroundColor(.orange)
+                if let estimate = snapshot.estimatedStatsGold, estimate >= 0 {
+                    Text("Ước tính: " + DotDisplay.fullNumber(Double(estimate))).font(.caption).foregroundColor(.orange)
+                } else {
+                    Text("Chưa đọc được Thống kê.").font(.caption).foregroundColor(.orange)
+                }
+            }
+            if let cash = snapshot.statsCashGold, cash >= 0,
+               let bars = snapshot.statsGoldBars, bars >= 0,
+               let nrj = snapshot.statsNrjBars, nrj >= 0 {
+                Divider()
+                Metric(label: "Vàng hiện có", value: DotDisplay.fullNumber(Double(cash)))
+                Metric(label: "Thỏi vàng", value: DotDisplay.fullNumber(Double(bars)))
+                Metric(label: "Thỏi NRJ", value: DotDisplay.fullNumber(Double(nrj)))
+                if let total = snapshot.statsRowsGold, total >= 0 {
+                    Metric(label: "Tổng quy đổi các dòng", value: DotDisplay.fullNumber(Double(total)))
+                }
+                let age = max(0, (snapshot.generatedAt - (snapshot.statsRowsReadAt ?? 0)) / 1000)
+                Text("\(snapshot.statsRowsRead ?? 0) dòng đã đọc" + (snapshot.statsRowsComplete == true ? "" : " • chưa đủ") + (age > 180 ? " • dữ liệu cũ" : ""))
+                    .font(.caption).foregroundColor(age > 180 || snapshot.statsRowsComplete != true ? .orange : .secondary)
+            }
+            if let gold = snapshot.statsGold, gold >= 0 {
+                Divider()
+                Metric(label: "Giá bán theo x" + number(store.data.rates.goldX, decimals: 2), value: money(store.data.rates.goldValue(Double(gold))))
             }
         }
     }
