@@ -226,7 +226,14 @@ struct DotLiveAccount: Decodable, Identifiable {
     let name: String
     let status: String
     let goldPerHour: String
+    let goldPerHourReadAt: Int64?
     let updatedAt: Int64
+    func freshSpeed(at timestamp: Int64) -> Bool {
+        let readAt = goldPerHourReadAt ?? updatedAt
+        guard readAt > 0, timestamp >= readAt - 5000, timestamp - readAt <= 60_000 else { return false }
+        guard let speed = DotDisplay.goldValue(goldPerHour) else { return false }
+        return speed.isFinite && speed >= 0 && speed <= 1e15
+    }
     let gems: String?
     let pink: String?
     let goldEarned: String?
@@ -414,8 +421,7 @@ struct DailyForecast {
             let status = DotDisplay.normalized(acc.status)
             let isActive = status.contains("dang danh quai") || status.contains("dang up") || status.contains("dang train")
             guard isActive else { continue }
-            let age = snapshot.generatedAt - acc.updatedAt
-            guard age >= -5_000, age <= 60_000,
+            guard acc.freshSpeed(at: snapshot.generatedAt),
                   let value = DotDisplay.goldValue(acc.goldPerHour), value.isFinite, value >= 0, value <= 1e15 else {
                 partial = true
                 continue
@@ -660,6 +666,12 @@ enum ItemAlertPlanner {
     }
     static func main() throws {
         let r = Rates()
+        let speedFixture = Data(#"{"name":"test","status":"Đang up","goldPerHour":"1.672.247.937","updatedAt":1000000,"goldPerHourReadAt":900000,"items":[]}"#.utf8)
+        let speedAccount = try JSONDecoder().decode(DotLiveAccount.self, from: speedFixture)
+        precondition(!speedAccount.freshSpeed(at: 1000000) && speedAccount.freshSpeed(at: 900000))
+        let oldSpeedFixture = Data(#"{"name":"test","status":"Đang up","goldPerHour":"1.672.247.937","updatedAt":1000000,"items":[]}"#.utf8)
+        let oldSpeedAccount = try JSONDecoder().decode(DotLiveAccount.self, from: oldSpeedFixture)
+        precondition(oldSpeedAccount.freshSpeed(at: 1000000))
         near(r.goldValue(1_000_000_000), 62_500)
         let sale = GoldSaleCalculation.make(cash: "1,5", unit: .billion, bars: "2", nrj: "3")!
         precondition(sale.totalGold == 2_158_800_000)
@@ -1329,6 +1341,7 @@ final class FarmStore: ObservableObject {
 
 struct RootView: View {
     @StateObject private var live = DotLiveStore()
+    @Environment(\.scenePhase) private var scenePhase
     @AppStorage("dot-live-ip-v1") private var ip = ""
     @State private var restored = false
     var body: some View {
@@ -1346,7 +1359,8 @@ struct RootView: View {
         }
         .tint(blue)
         .task { await ItemAlerts.shared.prepareOnLaunch() }
-        .task {
+        .task(id: scenePhase) {
+            guard scenePhase == .active else { return }
             if !restored {
                 restored = true
                 let code = DotSecrets.read()
@@ -1354,7 +1368,8 @@ struct RootView: View {
             }
             while !Task.isCancelled {
                 await live.refresh()
-                do { try await Task.sleep(nanoseconds: 15_000_000_000) } catch { break }
+                let seconds = live.pollSeconds
+                do { try await Task.sleep(nanoseconds: UInt64(seconds) * 1_000_000_000) } catch { break }
             }
         }
     }
@@ -1757,7 +1772,7 @@ struct LiveCompareScreen: View {
     }
     private func profit(_ account: DotLiveAccount, generatedAt: Int64) -> Double? {
         guard ItemAlertPlanner.active(account, timestamp: generatedAt),
-              generatedAt - account.updatedAt <= 60_000,
+              account.freshSpeed(at: generatedAt),
               let speed = DotDisplay.goldValue(account.goldPerHour) else { return nil }
         let p = plan(account)
         let expenses = LiveItemExpenses.make(account: account, generatedAt: generatedAt, prices: prices, rates: store.data.rates)
@@ -1778,15 +1793,16 @@ struct LiveCompareScreen: View {
                         if snapshot.accounts.isEmpty {
                             Text("Chưa có tài khoản trên VPS.").foregroundColor(.secondary)
                         }
+                        let referenceTime = live.referenceTime(snapshot)
                         let ranked = snapshot.accounts.sorted { a, b in
-                            let av = profit(a, generatedAt: snapshot.generatedAt)
-                            let bv = profit(b, generatedAt: snapshot.generatedAt)
+                            let av = profit(a, generatedAt: referenceTime)
+                            let bv = profit(b, generatedAt: referenceTime)
                             if let av = av, let bv = bv, av != bv { return av > bv }
                             if (av != nil) != (bv != nil) { return av != nil }
                             return a.name.localizedStandardCompare(b.name) == .orderedAscending
                         }
                         ForEach(ranked) { account in
-                            LiveCompareCard(account: account, generatedAt: snapshot.generatedAt,
+                            LiveCompareCard(account: account, generatedAt: referenceTime,
                                             plan: plan(account), rates: store.data.rates, prices: prices) {
                                 editingAccount = account
                             }
@@ -1822,7 +1838,7 @@ struct LiveCompareCard: View {
     let edit: () -> Void
     private var speed: Double? {
         guard ItemAlertPlanner.active(account, timestamp: generatedAt),
-              generatedAt - account.updatedAt <= 60_000 else { return nil }
+              account.freshSpeed(at: generatedAt) else { return nil }
         return DotDisplay.goldValue(account.goldPerHour)
     }
     private var expenses: LiveItemExpenses {
@@ -1838,6 +1854,7 @@ struct LiveCompareCard: View {
                     .font(.title3.weight(.bold)).foregroundColor(navy).monospacedDigit()
                     .fixedSize(horizontal: false, vertical: true)
                 if speed == nil { Text("Chưa có tốc độ mới; không tính dự kiến.").font(.caption).foregroundColor(.orange) }
+                else if DotDisplay.isCompactGold(account.goldPerHour) { Text("VPS chỉ gửi số rút gọn.").font(.caption).foregroundColor(.secondary) }
             }
             Metric(label: "Giờ up/ngày", value: hoursText(plan.hours))
             if let value = speed {
@@ -2342,6 +2359,16 @@ enum DotSecrets {
     @Published var message = "Chưa kết nối"
     @Published var busy = false
     @Published var connected = false
+    @Published private(set) var isLive = false
+    @Published private(set) var lastSuccess: Date?
+    @Published private(set) var lastHTTPAccepted = false
+    private var failures = 0
+    private var snapshotChangedAt: Date?
+    var pollSeconds: Int { failures == 0 ? 15 : min(15, 3 * failures) }
+    func referenceTime(_ last: DotLiveSnapshot) -> Int64 {
+        guard !isLive else { return last.generatedAt }
+        return last.generatedAt + max(70_000, Int64(max(0, Date().timeIntervalSince(lastSuccess ?? Date())) * 1000))
+    }
     @Published private(set) var warehouse: [WarehouseAccount] = []
     private var warehouseKey = ""
     private static let lastWarehouseKey = "dot-warehouse-scope-v1"
@@ -2376,7 +2403,6 @@ enum DotSecrets {
         return parts
     }
     func configure(ip: String, code: String) -> Bool {
-        disconnect(cancelAlerts: false)
         let clean = ip.trimmingCharacters(in: .whitespacesAndNewlines)
         let octets = clean.components(separatedBy: ".")
         guard octets.count == 4, octets.allSatisfy({ part in
@@ -2384,53 +2410,76 @@ enum DotSecrets {
             return String(n) == part
         }), let parts = Self.validPair(code),
               let url = URL(string: "https://" + clean + ":8443/snapshot") else {
-            ItemAlerts.shared.disconnected(); message = "IP hoặc mã ghép nối không hợp lệ."; return false
+            message = "IP hoặc mã ghép nối không hợp lệ."; return false
         }
+        if connected, endpoint == url, pin == parts[0], token == parts[1] { return true }
+        disconnect(cancelAlerts: false)
         let scope = SHA256.hash(data: Data((clean + ":" + parts[0]).utf8))
             .map { String(format: "%02x", Int($0)) }.joined()
         let key = "dot-warehouse-v1-" + scope
         if key != warehouseKey { loadWarehouse(key) }
         ItemAlerts.shared.changeScope(key)
         endpoint = url; pin = parts[0]; token = parts[1]; connected = true
+        message = "Đang kết nối VPS…"
         return true
     }
     func disconnect(cancelAlerts: Bool = true) {
         if cancelAlerts { ItemAlerts.shared.disconnected() }
         revision = UUID(); endpoint = nil; pin = ""; token = ""; snapshot = nil; busy = false; connected = false
+        isLive = false; lastSuccess = nil; lastHTTPAccepted = false; failures = 0; snapshotChangedAt = nil
         message = "Đã ngắt kết nối"
     }
     func refresh() async {
         guard !busy, let url = endpoint, connected else { return }
         let r = revision
         busy = true
+        lastHTTPAccepted = false
         defer { if revision == r { busy = false } }
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 8
-        config.timeoutIntervalForResource = 12
+        config.timeoutIntervalForRequest = 12
+        config.timeoutIntervalForResource = 18
+        config.waitsForConnectivity = false
         config.httpCookieStorage = nil
         let session = URLSession(configuration: config, delegate: DotPinDelegate(pin: pin), delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
         request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         do {
             let (data, response) = try await session.data(for: request)
             guard revision == r else { return }
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            lastHTTPAccepted = status == 200 || status == 503
             guard status == 200 else {
-                snapshot = nil
-                message = status == 401 ? "Mã ghép nối đã đổi." : status == 503 ? "Dot đang dừng hoặc không có dữ liệu mới." : "Lỗi máy chủ (\(status))."
+                isLive = false; failures = min(failures + 1, 5)
+                message = status == 401 ? "Mã ghép nối đã đổi. Hãy nhập mã mới." :
+                    status == 503 ? "Đã kết nối VPS, đang chờ dữ liệu Dot. Tự thử lại…" : "Lỗi máy chủ (\(status)). Tự thử lại…"
                 return
             }
             guard data.count <= 1_048_576 else { throw URLError(.dataLengthExceedsMaximum) }
             let next = try JSONDecoder().decode(DotLiveSnapshot.self, from: data)
             guard next.schema == 1 else { throw URLError(.cannotParseResponse) }
-            snapshot = next
+            // Bridge can be reachable while its writer is stalled. Don't
+            // relabel an old snapshot as a new sync.
+            let now = Date()
+            if snapshot?.generatedAt != next.generatedAt || snapshotChangedAt == nil { snapshotChangedAt = now }
+            guard next.generatedAt > 0, now.timeIntervalSince(snapshotChangedAt ?? now) <= 60 else {
+                isLive = false; failures = min(failures + 1, 5)
+                message = "VPS đã kết nối nhưng dữ liệu Dot chưa mới. Tự thử lại…"
+                return
+            }
+            snapshot = next; lastSuccess = now; failures = 0; isLive = next.running
             storeWarehouse(next)
             ItemAlerts.shared.receive(next, scope: warehouseKey)
-            message = next.running ? "Đã đồng bộ lúc " + Date().formatted(date: .omitted, time: .shortened) : "Dot đang dừng"
+            message = next.running ? "Đã đồng bộ lúc " + Date().formatted(date: .omitted, time: .standard) : "Đã kết nối VPS • Dot đang dừng"
         } catch {
-            guard revision == r else { return }
-            snapshot = nil; message = "Không kết nối được. Kiểm tra Dot Sync, port 8443 và mã ghép nối."
+            guard revision == r, !Task.isCancelled else { return }
+            isLive = false; failures = min(failures + 1, 5)
+            let e = error as NSError
+            if e.domain == NSURLErrorDomain && (e.code == NSURLErrorServerCertificateUntrusted || e.code == NSURLErrorSecureConnectionFailed || e.code == NSURLErrorServerCertificateHasBadDate) {
+                message = "Không xác thực được chứng chỉ VPS. Kiểm tra mã ghép nối và TLS; tự thử lại."
+            } else {
+                message = "Mất kết nối tạm thời • tự thử lại sau \(pollSeconds) giây"
+            }
         }
     }
 }
@@ -2572,7 +2621,7 @@ struct DotSummaryCard: View {
                 Text(DotDisplay.goldSpeedFull(account.goldPerHour) + " / 1 giờ")
                     .font(.title3.weight(.bold)).monospacedDigit().foregroundColor(navy)
                     .fixedSize(horizontal: false, vertical: true)
-                Text(stale ? "Dữ liệu cũ" : account.status)
+                Text(stale || !account.freshSpeed(at: generatedAt) ? "Vàng/giờ chưa có số liệu mới" : account.status)
                     .font(.caption).foregroundColor(stale ? .orange : .secondary)
             }
         }
@@ -2773,7 +2822,11 @@ struct WarehouseCell: View {
 struct DotLiveScreen: View {
     @EnvironmentObject private var store: FarmStore
     @AppStorage("dot-live-ip-v1") private var ip = ""
+    @State private var draftIP = ""
     @State private var code = ""
+    @State private var showPairEditor = false
+    @State private var testingPair = false
+    @State private var pairMessage = ""
     @FocusState private var editing: Bool
     @ObservedObject var live: DotLiveStore
     @State private var page: DotPage = .summary
@@ -2808,31 +2861,35 @@ struct DotLiveScreen: View {
             .scrollDismissesKeyboard(.interactively)
             .toolbar { ToolbarItem(placement: .navigationBarTrailing) { Button("Làm mới") { Task { await live.refresh() } }.disabled(live.busy || !live.connected) } }
             .refreshable { await live.refresh() }
-            .task { if code.isEmpty { code = DotSecrets.read() } }
+            .onAppear { if draftIP.isEmpty { draftIP = ip }; if ip.isEmpty || DotSecrets.read().isEmpty { showPairEditor = true } }
         }
     }
     private var status: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
-                Circle().fill(live.snapshot?.running == true ? Color.green : Color.orange).frame(width: 8, height: 8)
+                Circle().fill(live.isLive ? Color.green : Color.orange).frame(width: 8, height: 8)
                 Text(live.message).font(.caption)
                 Spacer()
                 if live.busy { ProgressView().controlSize(.small) }
+            }
+            if !live.isLive, let previous = live.lastSuccess {
+                Text("Đang hiển thị dữ liệu lần cuối: " + previous.formatted(date: .omitted, time: .standard))
+                    .font(.caption.weight(.semibold)).foregroundColor(.orange)
             }
             Text("Thời gian kho = số lượng × phút/item • n = ngày, g = giờ, p = phút.")
                 .font(.caption2).foregroundColor(.secondary)
         }.padding(.horizontal, 3)
     }
     private func goldTotal(_ snapshot: DotLiveSnapshot) -> some View {
-        let fresh = snapshot.accounts.filter { snapshot.generatedAt - $0.updatedAt <= 60_000 }
+        let fresh = snapshot.accounts.filter { $0.freshSpeed(at: snapshot.generatedAt) }
         let rates = fresh.compactMap { DotDisplay.goldValue($0.goldPerHour) }
         let approximate = fresh.contains { DotDisplay.isCompactGold($0.goldPerHour) }
         let totalText = rates.isEmpty ? "—" : (approximate ? "~" : "") + DotDisplay.fullNumber(rates.reduce(0, +))
         return Card {
-            Text("Tổng vàng / 1 giờ").font(.caption.weight(.semibold)).foregroundColor(.secondary)
+            Text(live.isLive ? "Tổng vàng / 1 giờ" : "Tổng vàng / 1 giờ (lần cuối)").font(.caption.weight(.semibold)).foregroundColor(.secondary)
             Text(totalText).font(.title2.weight(.bold)).foregroundColor(navy).monospacedDigit()
                 .fixedSize(horizontal: false, vertical: true)
-            Text("\(rates.count)/\(snapshot.accounts.count) acc có số liệu mới")
+            Text("\(rates.count)/\(snapshot.accounts.count) acc có số liệu" + (live.isLive ? " mới" : " lần cuối"))
                 .font(.caption).foregroundColor(rates.count == snapshot.accounts.count ? .secondary : .orange)
             Divider()
             Text("Tổng vàng hiện có").font(.caption.weight(.semibold)).foregroundColor(.secondary)
@@ -2886,7 +2943,7 @@ struct DotLiveScreen: View {
             }.font(.caption.weight(.semibold)).padding(.horizontal, 3)
             ForEach(snapshot.accounts.enumerated().map { DotIndexedAccount(index: $0.offset + 1, account: $0.element) }) { row in
                 let account = row.account
-                DotSummaryCard(account: account, index: row.index, generatedAt: snapshot.generatedAt,
+                DotSummaryCard(account: account, index: row.index, generatedAt: live.referenceTime(snapshot),
                                expanded: page == .detail || expanded.contains(account.id)) {
                     if page == .detail { page = .summary; expanded.remove(account.id) }
                     else if expanded.contains(account.id) { expanded.remove(account.id) }
@@ -2898,23 +2955,59 @@ struct DotLiveScreen: View {
     private var connection: some View {
         Card {
             Text("Kết nối VPS").font(.headline)
-            TextField("IP VPS", text: $ip).keyboardType(.numbersAndPunctuation)
-                .textInputAutocapitalization(.never).autocorrectionDisabled().focused($editing)
-                .textFieldStyle(.roundedBorder)
-            SecureField("Dán mã ghép nối từ Dot Sync", text: $code)
-                .textInputAutocapitalization(.never).autocorrectionDisabled().focused($editing)
-                .textFieldStyle(.roundedBorder)
-            Button("Kết nối / lưu mã") {
-                editing = false
-                if live.configure(ip: ip, code: code) {
-                    if !DotSecrets.save(code) { live.message = "Không lưu được mã vào Keychain." }
-                    page = .summary
-                    Task { await live.refresh() }
-                }
-            }.buttonStyle(.borderedProminent)
-            Button("Ngắt và quên mã") { live.disconnect(); DotSecrets.clear(); code = "" }.buttonStyle(.bordered)
+            if !ip.isEmpty && !DotSecrets.read().isEmpty {
+                Metric(label: "VPS đã lưu", value: ip)
+                Label(live.isLive ? "Đã kết nối" : "Tự kết nối lại", systemImage: live.isLive ? "checkmark.circle.fill" : "arrow.clockwise.circle")
+                    .foregroundColor(live.isLive ? .green : .orange)
+                Button("Kết nối lại bằng mã đã lưu") {
+                    editing = false
+                    if live.configure(ip: ip, code: DotSecrets.read()) {
+                        Task { await live.refresh() }
+                        page = .summary
+                    }
+                }.buttonStyle(.borderedProminent).disabled(testingPair)
+                Button(showPairEditor ? "Ẩn thay đổi kết nối" : "Đổi IP hoặc mã ghép nối") {
+                    showPairEditor.toggle(); draftIP = ip; code = ""; pairMessage = ""
+                }.buttonStyle(.bordered)
+            }
+            if showPairEditor || ip.isEmpty || DotSecrets.read().isEmpty {
+                TextField("IP VPS", text: $draftIP).keyboardType(.numbersAndPunctuation)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled().focused($editing)
+                    .textFieldStyle(.roundedBorder)
+                SecureField("Dán mã ghép nối từ Dot Agent", text: $code)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled().focused($editing)
+                    .textFieldStyle(.roundedBorder)
+                Button(testingPair ? "Đang xác thực…" : "Kết nối và lưu") {
+                    editing = false; pairMessage = ""; testingPair = true
+                    let newIP = draftIP.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let newCode = code.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let oldIP = ip, oldCode = DotSecrets.read()
+                    Task {
+                        defer { testingPair = false }
+                        guard live.configure(ip: newIP, code: newCode) else { pairMessage = live.message; return }
+                        await live.refresh()
+                        if live.lastHTTPAccepted {
+                            if DotSecrets.save(newCode) {
+                                ip = newIP; showPairEditor = false; code = ""; page = .summary
+                            } else {
+                                pairMessage = "Đã xác thực nhưng không lưu được mã vào Keychain."
+                            }
+                        } else {
+                            pairMessage = live.message
+                            if !oldIP.isEmpty && !oldCode.isEmpty { _ = live.configure(ip: oldIP, code: oldCode) }
+                            else { live.disconnect() }
+                        }
+                    }
+                }.buttonStyle(.borderedProminent).disabled(testingPair || live.busy || draftIP.isEmpty || code.isEmpty)
+                if !pairMessage.isEmpty { Text(pairMessage).font(.caption).foregroundColor(.orange) }
+            }
+            if !ip.isEmpty {
+                Button("Ngắt và quên mã", role: .destructive) {
+                    live.disconnect(); DotSecrets.clear(); ip = ""; draftIP = ""; code = ""; showPairEditor = true
+                }.buttonStyle(.bordered).disabled(testingPair)
+            }
             Text(live.message).font(.subheadline)
-            Text("Tự làm mới mỗi 15 giây khi mở app. Dữ liệu dùng chung giữa Tổng và So sánh up.").font(.caption).foregroundColor(.secondary)
+            Text("Tự đồng bộ mỗi 15 giây khi đang mở app, thử lại nhanh khi mất mạng. Khi mở lại app, dùng mã đã lưu; không cần nhập lại.").font(.caption).foregroundColor(.secondary)
         }
     }
 }

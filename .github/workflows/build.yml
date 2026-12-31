@@ -1,8 +1,8 @@
-name: Build iOS 2.9.5 IPA
+name: Build iOS 2.9.6 IPA
 on:
   workflow_dispatch:
   push:
-    branches: [dot-sync-v295-loi-nhuan]
+    branches: [dot-sync-v296-ket-noi]
 jobs:
   build:
     runs-on: macos-15
@@ -29,8 +29,8 @@ jobs:
           <key>CFBundleName</key><string>NgocRong</string>
           <key>CFBundleDisplayName</key><string>Ngọc Rồng</string>
           <key>CFBundlePackageType</key><string>APPL</string>
-          <key>CFBundleVersion</key><string>16</string>
-          <key>CFBundleShortVersionString</key><string>2.9.5</string>
+          <key>CFBundleVersion</key><string>17</string>
+          <key>CFBundleShortVersionString</key><string>2.9.6</string>
           <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/><key>NSExceptionDomains</key><dict><key>0.0.0.0/0</key><dict><key>NSExceptionAllowsInsecureHTTPLoads</key><true/></dict></dict></dict>
           <key>NSLocalNetworkUsageDescription</key><string>Kết nối Dot Sync trên VPS qua HTTPS và mã ghép nối.</string>
           <key>MinimumOSVersion</key><string>16.0</string>
@@ -72,5 +72,5 @@ jobs:
           unzip -t NgocRong.ipa
       - uses: actions/upload-artifact@v4
         with:
-          name: NgocRong-2.9.5-IPA
+          name: NgocRong-2.9.6-IPA
           path: NgocRong.ipa
