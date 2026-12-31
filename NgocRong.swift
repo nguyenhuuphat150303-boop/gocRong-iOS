@@ -179,6 +179,14 @@ enum DotDisplay {
         guard let value = goldValue(raw) else { return "—" }
         return fullNumber(value)
     }
+    static func isCompactGold(_ raw: String) -> Bool {
+        let token = raw.split(separator: "/", maxSplits: 1).first.map(String.init) ?? raw
+        return token.lowercased().contains { "bmk".contains($0) }
+    }
+    static func goldSpeedFull(_ raw: String) -> String {
+        let full = goldFull(raw)
+        return full != "—" && isCompactGold(raw) ? "~" + full : full
+    }
     static func goldCompact(_ raw: String) -> String {
         guard let value = goldValue(raw), value.isFinite, value >= 0, value <= 1e15 else { return "—" }
         let scale: Double
@@ -321,6 +329,34 @@ struct GoldSaleCalculation: Codable, Equatable {
         return GoldSaleCalculation(cash: cashGold, bars: tv, nrj: n, totalGold: total)
     }
     func vnd(rate: Rates) -> Double { rate.goldValue(Double(totalGold)) }
+}
+
+struct GoldSaleTarget {
+    let targetGold: Int64
+    let onlyNRJ: GoldSaleCalculation
+    let onlyBars: GoldSaleCalculation
+    let mixed: GoldSaleCalculation
+
+    static func make(vnd: String, rate: Rates) -> GoldSaleTarget? {
+        guard let amount = GoldSaleCalculation.count(vnd), amount > 0,
+              rate.goldX.isFinite, rate.goldX > 0,
+              let x = Decimal(string: String(rate.goldX), locale: Locale(identifier: "en_US_POSIX")) else { return nil }
+        var raw = Decimal(amount) * x * 1000
+        var rounded = Decimal()
+        NSDecimalRound(&rounded, &raw, 0, .up)
+        guard rounded > 0, rounded <= Decimal(GoldSaleCalculation.limit) else { return nil }
+        let target = NSDecimalNumber(decimal: rounded).int64Value
+        let n = GoldSaleCalculation.nrjGold, b = GoldSaleCalculation.barGold
+        func ceilDiv(_ value: Int64, _ divisor: Int64) -> Int64 { (value + divisor - 1) / divisor }
+        func sale(_ nrj: Int64, _ bars: Int64) -> GoldSaleCalculation? {
+            GoldSaleCalculation.make(cash: "", unit: .exact, bars: String(bars), nrj: String(nrj))
+        }
+        let wholeNRJ = target / n
+        guard let allNRJ = sale(ceilDiv(target, n), 0),
+              let allBars = sale(0, ceilDiv(target, b)),
+              let combo = sale(wholeNRJ, ceilDiv(target % n, b)) else { return nil }
+        return GoldSaleTarget(targetGold: target, onlyNRJ: allNRJ, onlyBars: allBars, mixed: combo)
+    }
 }
 
 struct GoldSaleNote: Codable, Identifiable {
@@ -494,6 +530,62 @@ enum AlertItem: String, Codable, CaseIterable, Identifiable {
     }
     var secondsPerItem: Double { self == .clover || self == .mask ? 1800 : 600 }
 }
+// Prices for confirmed automatic-use items. Gem purchases are converted using the saved gem rate.
+struct LiveItemPrices: Codable, Equatable {
+    var ragePack = 65_000.0
+    var maskGems = 2.0
+    var e10Gems = 2.0
+    var cloverGems = 10.0
+    var evilVND = 3_500.0
+    func hourly(_ item: AlertItem, rates: Rates) -> Double? {
+        let price: Double
+        switch item {
+        case .rage: price = ragePack / 999
+        case .mask: price = rates.gemValue(maskGems)
+        case .e10: price = rates.gemValue(e10Gems)
+        case .clover: price = rates.gemValue(cloverGems)
+        case .evil: price = evilVND
+        case .food: return nil
+        }
+        return price * 3600 / item.secondsPerItem
+    }
+}
+struct LiveItemExpenses {
+    struct Entry: Identifiable {
+        let kind: AlertItem
+        let hourly: Double
+        var id: AlertItem { kind }
+    }
+    let entries: [Entry]
+    let missing: [String]
+    let confirmed: Bool
+    var complete: Bool { confirmed && missing.isEmpty }
+    var hourly: Double { entries.reduce(0) { $0 + $1.hourly } }
+    static func make(account: DotLiveAccount, generatedAt: Int64, prices: LiveItemPrices, rates: Rates) -> LiveItemExpenses {
+        guard account.autoVerified == true, let items = account.autoItems else {
+            return LiveItemExpenses(entries: [], missing: [], confirmed: false)
+        }
+        var seen = Set<AlertItem>()
+        var entries: [Entry] = []
+        var missing = Set<String>()
+        for item in items {
+            guard item.readAt > 0, generatedAt - item.readAt <= 180_000, item.readAt <= generatedAt + 5000 else {
+                missing.insert(item.kind + " (dữ liệu cũ)"); continue
+            }
+            if item.quantity == 0 && (item.activeSeconds ?? 0) <= 0 {
+                // Configured but empty: do not assume that it is presently consumed.
+                missing.insert(item.kind + " (đã hết)"); continue
+            }
+            guard let kind = AlertItem.classify(item), let hourly = prices.hourly(kind, rates: rates) else {
+                missing.insert(item.kind + " (chưa có giá)"); continue
+            }
+            if seen.insert(kind).inserted { entries.append(Entry(kind: kind, hourly: hourly)) }
+        }
+        return LiveItemExpenses(entries: entries.sorted { $0.kind.rawValue < $1.kind.rawValue },
+                                missing: missing.sorted(), confirmed: account.autoLimited != true)
+    }
+}
+
 struct ItemAlertPreferences: Codable, Equatable {
     var enabled = false
     var selected = Set(AlertItem.allCases)
@@ -572,6 +664,22 @@ enum ItemAlertPlanner {
         let sale = GoldSaleCalculation.make(cash: "1,5", unit: .billion, bars: "2", nrj: "3")!
         precondition(sale.totalGold == 2_158_800_000)
         near(sale.vnd(rate: r), 134_925)
+        let reverse = GoldSaleTarget.make(vnd: "500.000", rate: r)!
+        precondition(reverse.targetGold == 8_000_000_000)
+        precondition(reverse.onlyNRJ.nrj == 42 && reverse.onlyBars.bars == 217)
+        precondition(reverse.mixed.nrj == 41 && reverse.mixed.bars == 1)
+        precondition(reverse.mixed.totalGold >= reverse.targetGold)
+        precondition(GoldSaleTarget.make(vnd: "-1", rate: r) == nil)
+        precondition(GoldSaleTarget.make(vnd: "", rate: r) == nil)
+        let prices = LiveItemPrices()
+        near(prices.hourly(.rage, rates: r)!, 65_000.0 / 999 * 6)
+        near(prices.hourly(.mask, rates: r)!, 2 * r.gemValue(2))
+        near(prices.hourly(.e10, rates: r)!, 6 * r.gemValue(2))
+        near(prices.hourly(.clover, rates: r)!, 2 * r.gemValue(10))
+        near(prices.hourly(.evil, rates: r)!, 21_000)
+        precondition(prices.hourly(.food, rates: r) == nil)
+        precondition(DotDisplay.goldSpeedFull("1.672.247.937 / giờ") == "1.672.247.937")
+        precondition(DotDisplay.goldSpeedFull("1B67") == "~1.670.000.000")
         precondition(GoldSaleCalculation.make(cash: "1.000.000.000", unit: .exact, bars: "", nrj: "")?.totalGold == 1_000_000_000)
         precondition(GoldSaleCalculation.make(cash: "", unit: .billion, bars: "", nrj: "10")?.totalGold == 1_950_000_000)
         precondition(GoldSaleCalculation.make(cash: "500", unit: .million, bars: "0", nrj: "0")?.totalGold == 500_000_000)
@@ -685,6 +793,11 @@ enum ItemAlertPlanner {
         {"name":"C","status":"Đang đánh quái","goldPerHour":"1b","updatedAt":\(ms),"items":[],"autoVerified":true,"autoLimited":true,"autoItems":[{"id":381,"kind":"Cuồng nộ","quantity":0,"minutesPerItem":10,"readAt":\(ms)}]}]}
         """
         let alertSnapshot = try JSONDecoder().decode(DotLiveSnapshot.self, from: Data(fixture.utf8))
+        let confirmedCosts = LiveItemExpenses.make(account: alertSnapshot.accounts[0], generatedAt: ms, prices: prices, rates: r)
+        precondition(confirmedCosts.confirmed && !confirmedCosts.complete)
+        precondition(confirmedCosts.entries.count == 2)
+        near(confirmedCosts.hourly, 65_000.0 / 999 * 6 + r.gemValue(2) * 2)
+        precondition(!LiveItemExpenses.make(account: alertSnapshot.accounts[2], generatedAt: ms, prices: prices, rates: r).confirmed)
         var alertPrefs = ItemAlertPreferences()
         precondition(ItemAlertPlanner.make(alertSnapshot, preferences: alertPrefs, now: alertNow).isEmpty)
         alertPrefs.enabled = true
@@ -1630,14 +1743,27 @@ struct LiveComparePlan: Codable {
     var hours: Double = 24
     var gemsPer24h: Double = 13_000
     var itemCostPerDay: Double? = nil
+    var includeExtraGems: Bool? = nil
 }
 struct LiveCompareScreen: View {
     @ObservedObject var live: DotLiveStore
     @EnvironmentObject private var store: FarmStore
     @AppStorage("dot-live-plans-v1") private var planData = Data()
+    @AppStorage("dot-live-item-prices-v1") private var priceData = Data()
+    private var prices: LiveItemPrices { (try? JSONDecoder().decode(LiveItemPrices.self, from: priceData)) ?? LiveItemPrices() }
     @State private var editingAccount: DotLiveAccount?
     private var plans: [String: LiveComparePlan] {
         (try? JSONDecoder().decode([String: LiveComparePlan].self, from: planData)) ?? [:]
+    }
+    private func profit(_ account: DotLiveAccount, generatedAt: Int64) -> Double? {
+        guard ItemAlertPlanner.active(account, timestamp: generatedAt),
+              generatedAt - account.updatedAt <= 60_000,
+              let speed = DotDisplay.goldValue(account.goldPerHour) else { return nil }
+        let p = plan(account)
+        let expenses = LiveItemExpenses.make(account: account, generatedAt: generatedAt, prices: prices, rates: store.data.rates)
+        guard expenses.complete else { return nil }
+        let extra = p.includeExtraGems == true ? store.data.rates.gemValue(p.gemsPer24h / 24) : 0
+        return (store.data.rates.goldValue(speed) - expenses.hourly - extra) * p.hours
     }
     private func plan(_ account: DotLiveAccount) -> LiveComparePlan {
         plans[account.id] ?? LiveComparePlan()
@@ -1652,9 +1778,16 @@ struct LiveCompareScreen: View {
                         if snapshot.accounts.isEmpty {
                             Text("Chưa có tài khoản trên VPS.").foregroundColor(.secondary)
                         }
-                        ForEach(snapshot.accounts) { account in
+                        let ranked = snapshot.accounts.sorted { a, b in
+                            let av = profit(a, generatedAt: snapshot.generatedAt)
+                            let bv = profit(b, generatedAt: snapshot.generatedAt)
+                            if let av = av, let bv = bv, av != bv { return av > bv }
+                            if (av != nil) != (bv != nil) { return av != nil }
+                            return a.name.localizedStandardCompare(b.name) == .orderedAscending
+                        }
+                        ForEach(ranked) { account in
                             LiveCompareCard(account: account, generatedAt: snapshot.generatedAt,
-                                            plan: plan(account), rates: store.data.rates) {
+                                            plan: plan(account), rates: store.data.rates, prices: prices) {
                                 editingAccount = account
                             }
                         }
@@ -1685,10 +1818,15 @@ struct LiveCompareCard: View {
     let generatedAt: Int64
     let plan: LiveComparePlan
     let rates: Rates
+    let prices: LiveItemPrices
     let edit: () -> Void
     private var speed: Double? {
-        guard generatedAt - account.updatedAt <= 60_000 else { return nil }
+        guard ItemAlertPlanner.active(account, timestamp: generatedAt),
+              generatedAt - account.updatedAt <= 60_000 else { return nil }
         return DotDisplay.goldValue(account.goldPerHour)
+    }
+    private var expenses: LiveItemExpenses {
+        LiveItemExpenses.make(account: account, generatedAt: generatedAt, prices: prices, rates: rates)
     }
     var body: some View {
         Card {
@@ -1696,24 +1834,43 @@ struct LiveCompareCard: View {
                 .fixedSize(horizontal: false, vertical: true)
             Text(account.status).font(.caption).foregroundColor(.secondary)
             VStack(alignment: .leading, spacing: 3) {
-                Text(DotDisplay.goldFull(account.goldPerHour) + " / 1 giờ")
+                Text(DotDisplay.goldSpeedFull(account.goldPerHour) + " / 1 giờ")
                     .font(.title3.weight(.bold)).foregroundColor(navy).monospacedDigit()
                     .fixedSize(horizontal: false, vertical: true)
                 if speed == nil { Text("Chưa có tốc độ mới; không tính dự kiến.").font(.caption).foregroundColor(.orange) }
             }
             Metric(label: "Giờ up/ngày", value: hoursText(plan.hours))
             if let value = speed {
-                let income = rates.goldValue(value * plan.hours)
-                let gemCost = rates.gemValue(plan.gemsPer24h * plan.hours / 24)
-                Metric(label: "Vàng dự kiến/ngày", value: DotDisplay.fullNumber(value * plan.hours))
-                Metric(label: "Doanh thu", value: money(income))
-                Metric(label: "Chi phí ngọc", value: money(gemCost))
-                if let item = plan.itemCostPerDay {
-                    Metric(label: "Chi phí item/ngày", value: money(item))
-                    Metric(label: "Lãi dự kiến", value: money(income - gemCost - item))
+                let hourlyRevenue = rates.goldValue(value)
+                let extra = plan.includeExtraGems == true ? rates.gemValue(plan.gemsPer24h / 24) : 0
+                let e = expenses
+                Metric(label: "Doanh thu / giờ", value: money(hourlyRevenue))
+                Divider()
+                Text("Item tự động dùng").font(.subheadline.bold()).foregroundColor(navy)
+                ForEach(e.entries) { entry in
+                    Metric(label: entry.kind.label, value: money(entry.hourly) + "/giờ")
+                }
+                if e.entries.isEmpty { Text(e.complete ? "Không có item tính phí." : "Chưa xác nhận item đang dùng.").font(.caption).foregroundColor(.secondary) }
+                Metric(label: "Chi phí item đã biết / giờ", value: money(e.hourly))
+                Metric(label: "Chi phí item đã biết / ngày", value: money(e.hourly * plan.hours))
+                if extra > 0 { Metric(label: "Ngọc ngoài item / giờ", value: money(extra)) }
+                if e.complete {
+                    Metric(label: "Lãi dự kiến / giờ", value: money(hourlyRevenue - e.hourly - extra))
+                    Text(money((hourlyRevenue - e.hourly - extra) * plan.hours) + " / ngày")
+                        .font(.title3.bold()).foregroundColor(hourlyRevenue >= e.hourly + extra ? .green : .red)
+                    Text("Ước tính nếu duy trì các item này trong số giờ up đã đặt.").font(.caption).foregroundColor(.secondary)
                 } else {
-                    Metric(label: "Lãi trước chi phí item", value: money(income - gemCost))
-                    Text("Chưa nhập chi phí item/ngày.").font(.caption).foregroundColor(.orange)
+                    if !e.confirmed { Text("VPS chưa xác nhận đầy đủ danh sách tự dùng.").font(.caption).foregroundColor(.orange) }
+                    ForEach(e.missing, id: \.self) { name in
+                        Text(name).font(.caption).foregroundColor(.orange)
+                    }
+                    if let manual = plan.itemCostPerDay {
+                        Metric(label: "Lãi / ngày (chi phí nhập tay)", value: money((hourlyRevenue - extra) * plan.hours - manual))
+                    } else {
+                        Metric(label: "Lãi sau chi phí đã biết / giờ", value: money(hourlyRevenue - e.hourly - extra))
+                        Metric(label: "Lãi sau chi phí đã biết / ngày", value: money((hourlyRevenue - e.hourly - extra) * plan.hours))
+                        Text("Chưa trừ item thiếu dữ liệu; không phải lãi ròng.").font(.caption.weight(.semibold)).foregroundColor(.orange)
+                    }
                 }
             }
             Button("Chỉnh giờ up và chi phí") { edit() }.buttonStyle(.bordered).controlSize(.small)
@@ -1727,18 +1884,20 @@ struct LiveCompareEditor: View {
     @State private var hours: String
     @State private var gems: String
     @State private var item: String
+    @State private var includeExtraGems: Bool
     init(name: String, initial: LiveComparePlan, save: @escaping (LiveComparePlan) -> Void) {
         self.name = name
         self.save = save
         _hours = State(initialValue: input(initial.hours))
         _gems = State(initialValue: input(initial.gemsPer24h))
         _item = State(initialValue: initial.itemCostPerDay.map(input) ?? "")
+        _includeExtraGems = State(initialValue: initial.includeExtraGems ?? false)
     }
     private var result: LiveComparePlan? {
         guard let h = decimal(hours), h <= 24, let g = decimal(gems), g <= 1e9 else { return nil }
         let expense = item.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : decimal(item)
         if !item.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && expense == nil { return nil }
-        return LiveComparePlan(hours: h, gemsPer24h: g, itemCostPerDay: expense)
+        return LiveComparePlan(hours: h, gemsPer24h: g, itemCostPerDay: expense, includeExtraGems: includeExtraGems)
     }
     var body: some View {
         NavigationStack {
@@ -1746,11 +1905,15 @@ struct LiveCompareEditor: View {
                 Section(name) {
                     Text("Giờ up/ngày (0–24)").font(.caption)
                     TextField("24", text: $hours).keyboardType(.decimalPad)
-                    Text("Ngọc / 24 giờ").font(.caption)
-                    TextField("13000", text: $gems).keyboardType(.numberPad)
-                    Text("Chi phí item/ngày (VNĐ, theo số giờ trên)").font(.caption)
+                    Toggle("Tính thêm ngọc ngoài các item", isOn: $includeExtraGems)
+                    if includeExtraGems {
+                        Text("Ngọc ngoài item / 24 giờ").font(.caption)
+                        TextField("0", text: $gems).keyboardType(.numberPad)
+                    }
+                    Text("Chỉ nhập ngọc cho chi phí khác, không nhập lại ngọc mua E10, khẩu trang, cỏ 4 lá.").font(.caption).foregroundColor(.secondary)
+                    Text("Chi phí item/ngày nhập tay (dự phòng)").font(.caption)
                     TextField("Chưa nhập", text: $item).keyboardType(.numberPad)
-                    Text("Để trống nếu chưa biết; nhập 0 nếu không mất chi phí item.").font(.caption).foregroundColor(.secondary)
+                    Text("Chỉ dùng khi VPS chưa có đủ dữ liệu item; không cộng trùng với chi phí tự động.").font(.caption).foregroundColor(.secondary)
                 }
             }.navigationTitle("Thiết lập dự kiến")
                 .toolbar {
@@ -1768,6 +1931,7 @@ struct GoldSaleScreen: View {
     @EnvironmentObject private var store: FarmStore
     @AppStorage("dot-gold-sale-notes-v1") private var notesData = Data()
     @State private var gold = ""
+    @State private var targetVND = ""
     @State private var unit: SaleGoldUnit = .billion
     @State private var bars = ""
     @State private var nrj = ""
@@ -1775,7 +1939,7 @@ struct GoldSaleScreen: View {
     @State private var feedback = ""
     @State private var deleteID: UUID?
     @State private var showDelete = false
-    private enum SaleField: Hashable { case gold, bars, nrj, note }
+    private enum SaleField: Hashable { case gold, bars, nrj, note, target }
     @FocusState private var focused: SaleField?
 
     private var notes: [GoldSaleNote] {
@@ -1790,6 +1954,7 @@ struct GoldSaleScreen: View {
         NavigationStack {
             ScrollView {
                 LazyVStack(spacing: 12) {
+                    targetCard
                     calculatorCard
                     notesCard
                 }.padding(12)
@@ -1811,6 +1976,40 @@ struct GoldSaleScreen: View {
                     deleteID = nil
                 }
             } message: { Text("Thao tác này chỉ xóa ghi chú bán vàng trên iPhone.") }
+        }
+    }
+    private var targetCard: some View {
+        Card {
+            Text("Nhập tiền → NRJ / thỏi vàng").font(.headline).foregroundColor(navy)
+            Text("Tỷ giá x" + number(rates.goldX, decimals: 2)).font(.caption).foregroundColor(.secondary)
+            TextField("Ví dụ: 500000", text: $targetVND).keyboardType(.numberPad)
+                .textFieldStyle(.roundedBorder).focused($focused, equals: .target)
+            if let target = GoldSaleTarget.make(vnd: targetVND, rate: rates) {
+                Metric(label: "Vàng cần giao", value: DotDisplay.fullNumber(Double(target.targetGold)))
+                targetOption("Chỉ NRJ", sale: target.onlyNRJ)
+                targetOption("Chỉ thỏi vàng", sale: target.onlyBars)
+                targetOption("Kết hợp NRJ + thỏi", sale: target.mixed)
+                Text("Làm tròn số thỏi lên để giao đủ. Bấm Dùng để chuyển xuống máy tính và lưu ghi chú.").font(.caption).foregroundColor(.secondary)
+            } else if !targetVND.isEmpty {
+                Text("Nhập số tiền nguyên dương hợp lệ.").font(.caption).foregroundColor(.orange)
+            }
+        }
+    }
+    private func targetOption(_ label: String, sale: GoldSaleCalculation) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Divider()
+            Text(label).font(.caption.weight(.medium)).foregroundColor(.secondary)
+            HStack {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("\(sale.nrj) NRJ + \(sale.bars) thỏi").font(.headline).foregroundColor(navy)
+                    Text("Giá trị: " + money(sale.vnd(rate: rates))).font(.caption).foregroundColor(.green)
+                }
+                Spacer()
+                Button("Dùng") {
+                    unit = .exact; gold = ""; nrj = String(sale.nrj); bars = String(sale.bars); focused = nil
+                    feedback = "Đã chuyển số thỏi xuống máy tính."
+                }.buttonStyle(.bordered).controlSize(.small)
+            }
         }
     }
     private var calculatorCard: some View {
@@ -1940,6 +2139,48 @@ struct GoldSaleScreen: View {
     }
 }
 
+struct LiveItemPriceSettings: View {
+    @AppStorage("dot-live-item-prices-v1") private var priceData = Data()
+    @State private var rage = ""
+    @State private var mask = ""
+    @State private var e10 = ""
+    @State private var clover = ""
+    @State private var evil = ""
+    @State private var saved = false
+    @FocusState private var focus: String?
+    private var result: LiveItemPrices? {
+        guard let r = decimal(rage), let m = decimal(mask), let e = decimal(e10),
+              let c = decimal(clover), let t = decimal(evil),
+              [r,m,e,c,t].allSatisfy({ $0 <= 1e9 }) else { return nil }
+        return LiveItemPrices(ragePack: r, maskGems: m, e10Gems: e, cloverGems: c, evilVND: t)
+    }
+    var body: some View {
+        Section("Giá item tự động") {
+            field("Cuồng nộ (đ / 999 cái)", $rage)
+            field("Khẩu trang (ngọc / 30 phút)", $mask)
+            field("E10 (ngọc / 10 phút)", $e10)
+            field("Cỏ 4 lá (ngọc / 30 phút)", $clover)
+            field("Tà ác (đ / cái, 10 phút)", $evil)
+            Button("Lưu giá item") {
+                guard let value = result, let data = try? JSONEncoder().encode(value) else { return }
+                priceData = data; focus = nil; saved = true
+            }.disabled(result == nil)
+            if saved { Text("Đã lưu giá item.").foregroundColor(.green) }
+        }.onAppear {
+            let p = (try? JSONDecoder().decode(LiveItemPrices.self, from: priceData)) ?? LiveItemPrices()
+            rage = input(p.ragePack); mask = input(p.maskGems); e10 = input(p.e10Gems)
+            clover = input(p.cloverGems); evil = input(p.evilVND)
+        }
+    }
+    private func field(_ label: String, _ value: Binding<String>) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label).font(.caption).foregroundColor(.secondary)
+            TextField(label, text: value).keyboardType(.decimalPad).focused($focus, equals: label)
+                .onChange(of: value.wrappedValue) { _ in saved = false }
+        }
+    }
+}
+
 struct SettingsScreen: View {
     @EnvironmentObject private var store: FarmStore
     @State private var gold = ""
@@ -1964,11 +2205,12 @@ struct SettingsScreen: View {
                     }.disabled((decimal(gold) ?? 0) < 0.001 || (decimal(gems) ?? 0) < 1)
                     if saved { Text("Đã lưu tỷ giá.").foregroundColor(.green) }
                 }
+                LiveItemPriceSettings()
                 ItemNotificationSection()
                 UpdateSection()
                 Section("Cách tính") {
-                    Text("So sánh up lấy tốc độ vàng và tên tài khoản trực tiếp từ VPS. Giờ up, ngọc và chi phí item/ngày là dữ liệu dự kiến bạn chỉnh riêng cho mỗi tài khoản.")
-                    Text("Lãi dự kiến = tiền vàng − tiền ngọc − chi phí item. Nếu chưa nhập chi phí item, chỉ hiển thị lãi trước khoản này.")
+                    Text("So sánh up lấy tốc độ vàng, tên và danh sách tự dùng từ VPS. Chi phí tự động theo giá item và tỷ giá ngọc đã lưu.")
+                    Text("Ngọc mua item đã nằm trong chi phí item. Chỉ bật tính thêm ngọc nếu có chi phí ngọc khác. Dữ liệu thiếu được đánh dấu, không coi là lãi ròng.")
                     Text("Dữ liệu thủ công ở các bản cũ được giữ nguyên, nhưng không xuất hiện ở menu mới.")
                 }
             }
@@ -2327,7 +2569,7 @@ struct DotSummaryCard: View {
                     .font(.subheadline.weight(.semibold)).foregroundColor(blue).padding(.top, 4)
             }
             VStack(alignment: .leading, spacing: 4) {
-                Text(DotDisplay.goldFull(account.goldPerHour) + " / 1 giờ")
+                Text(DotDisplay.goldSpeedFull(account.goldPerHour) + " / 1 giờ")
                     .font(.title3.weight(.bold)).monospacedDigit().foregroundColor(navy)
                     .fixedSize(horizontal: false, vertical: true)
                 Text(stale ? "Dữ liệu cũ" : account.status)
@@ -2371,7 +2613,7 @@ struct DotSummaryCard: View {
     }
     private var details: some View {
         VStack(alignment: .leading, spacing: 7) {
-            Metric(label: "Vàng/giờ", value: DotDisplay.goldFull(account.goldPerHour))
+            Metric(label: "Vàng/giờ", value: DotDisplay.goldSpeedFull(account.goldPerHour))
             Metric(label: "Ngọc xanh", value: account.gems ?? "—")
             Metric(label: "Ngọc hồng", value: account.pink ?? "—")
             if let earned = account.goldEarned, !earned.isEmpty { Metric(label: "Vàng đã up", value: DotDisplay.goldFull(earned)) }
@@ -2584,7 +2826,8 @@ struct DotLiveScreen: View {
     private func goldTotal(_ snapshot: DotLiveSnapshot) -> some View {
         let fresh = snapshot.accounts.filter { snapshot.generatedAt - $0.updatedAt <= 60_000 }
         let rates = fresh.compactMap { DotDisplay.goldValue($0.goldPerHour) }
-        let totalText = rates.isEmpty ? "—" : DotDisplay.fullNumber(rates.reduce(0, +))
+        let approximate = fresh.contains { DotDisplay.isCompactGold($0.goldPerHour) }
+        let totalText = rates.isEmpty ? "—" : (approximate ? "~" : "") + DotDisplay.fullNumber(rates.reduce(0, +))
         return Card {
             Text("Tổng vàng / 1 giờ").font(.caption.weight(.semibold)).foregroundColor(.secondary)
             Text(totalText).font(.title2.weight(.bold)).foregroundColor(navy).monospacedDigit()
